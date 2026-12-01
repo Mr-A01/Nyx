@@ -1,0 +1,7 @@
+# Pi Coding Agent - private local configuration and prompts
+.pi/
+
+# Environment secrets
+.env
+.env.*
+!.env.example

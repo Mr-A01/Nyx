@@ -11,8 +11,8 @@ on:
       - 'public/index.php'
       - '.github/workflows/php-lint.yml'
 
-  permissions:
-      contents: read
+permissions:
+  contents: read
 
 jobs:
   lint:

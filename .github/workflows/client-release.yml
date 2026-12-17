@@ -1,0 +1,61 @@
+name: Client release
+on:
+  push:
+    tags: ["client-v*"]
+permissions:
+  contents: read
+jobs:
+  verify-version:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Tag must equal client/VERSION
+        run: |
+          version=$(tr -d ' \n' < client/VERSION)
+          tag="${{ github.ref_name }}"
+          test "$tag" = "client-v$version" || { echo "tag $tag != client-v$version"; exit 1; }
+          echo "releasing NYX Client $version"
+  build:
+    needs: verify-version
+    uses: ./.github/workflows/client-build.yml
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: "nyx-*", path: artifacts, merge-multiple: true }
+      - name: Assert exactly the 12 commissioned assets
+        run: |
+          mkdir -p dist-release
+          # arch-input artifact is build input, not a release asset
+          for f in NYX-Setup-x64.exe NYX-x64.msi NYX-Portable-x64.zip \
+                   NYX-x86_64.AppImage NYX-amd64.deb nyx-client-x86_64.pkg.tar.zst \
+                   NYX-Linux-Portable-x86_64.zip NYX-Universal.apk NYX-arm64-v8a.apk \
+                   NYX-armeabi-v7a.apk NYX-x86_64.apk NYX.aab; do
+            cp "artifacts/$f" "dist-release/$f"
+          done
+          node client/scripts/validate-release.mjs dist-release
+      - name: Publish GitHub Release (MHDLabs/Nyx only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(tr -d ' \n' < client/VERSION)
+          cat > /tmp/notes.md <<EOF
+          NYX Client $version — Tauri 2 client for user-configured NYX relays (API v3).
+
+          Windows installers are unsigned (SmartScreen may warn).
+          Android APKs/AAB are signed with a fresh ephemeral key for this
+          release: uninstall any previous build before installing.
+          Linux portable and Windows portable need WebKitGTK/WebView2 runtimes
+          as documented in docs/client/.
+          EOF
+          gh release create "${{ github.ref_name }}" dist-release/* \
+            --repo "${{ github.repository }}" \
+            --title "NYX Client v$version" --notes-file /tmp/notes.md
+          gh release view "${{ github.ref_name }}" --repo "${{ github.repository }}" \
+            --json assets --jq '.assets[].name' | sort

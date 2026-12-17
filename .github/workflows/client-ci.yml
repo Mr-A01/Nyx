@@ -46,3 +46,11 @@ jobs:
           cargo test --manifest-path client/core/Cargo.toml
       - name: Tauri shell check
         run: cargo check --manifest-path client/src-tauri/Cargo.toml
+      - name: npm audit
+        working-directory: client
+        run: npm audit --audit-level=high
+      - name: cargo audit (core + src-tauri)
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --file client/core/Cargo.lock
+          cargo audit --file client/src-tauri/Cargo.lock

@@ -243,7 +243,7 @@ final class FederationController
     public function heal(Request $r): JsonResponse
     {
         $dataRoot = defined('DATA_DIR') ? DATA_DIR : '';
-        $result = (new MeshEngineAdapter('', $dataRoot))->heal();
+        $result = (new MeshEngineAdapter($dataRoot))->heal();
         $status = ($result['status'] ?? '') === 'unsupported' ? 501 : 200;
         return ApiEnvelope::ok($result + ['time_ms' => ApiEnvelope::nowMs()], $status);
     }

@@ -26,4 +26,4 @@
 ## توسعه
 `Issue → Branch → Test → Pull Request → Merge`
 
-<p align="center"><img src="docs/assets/nyx-logo.svg" width="64" alt="logo" /></p>
+<p align="center"><img src="docs/assets/nyx-logo.png" width="64" alt="logo" /></p>

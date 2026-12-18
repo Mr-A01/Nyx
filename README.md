@@ -201,6 +201,6 @@ git push -u origin HEAD
 Proprietary — all rights reserved unless a separate license file states otherwise.
 
 <p align="center">
-  <img src="docs/assets/nyx-logo.svg" width="72" alt="NYX" /><br/>
+  <img src="docs/assets/nyx-logo.png" width="72" alt="NYX" /><br/>
   <sub>Built for real relays — not idle hashing.</sub>
 </p>

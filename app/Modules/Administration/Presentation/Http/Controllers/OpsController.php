@@ -70,7 +70,15 @@ final class OpsController {
         if ($dataDir !== '' && is_dir($dataDir)) {
             $probe = rtrim($dataDir,'/').'/.health_probe';
             $writable = @file_put_contents($probe, (string)ApiEnvelope::nowMs(), LOCK_EX) !== false;
-            if ($writable) @unlink($probe);
+            if ($writable) {
+                $realDir = realpath($dataDir);
+                $realProbe = realpath($probe);
+                if ($realDir !== false && $realProbe !== false
+                    && dirname($realProbe) === $realDir
+                    && basename($realProbe) === '.health_probe') {
+                    @unlink($realProbe);
+                }
+            }
             try {
                 $store = new FileStore($dataDir);
                 $t = $store->get('topology/nodes.json');

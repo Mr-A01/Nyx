@@ -151,7 +151,7 @@ jobs:
           PY
           docker run --rm -v "$PWD/arch-input:/src" -v "$PWD/dist-release:/out" \
             archlinux:base-devel bash -euo pipefail -c '
-              pacman -Syu --noconfirm namcap >/dev/null
+              pacman -Syu --noconfirm namcap webkit2gtk-4.1 gtk3 >/dev/null
               useradd -m builder
               cp -r /src /home/builder/build
               chown -R builder:builder /home/builder/build

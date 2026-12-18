@@ -38,8 +38,29 @@
     if (!keyPrefix || k === PROFILE_CACHE_KEY || !k.startsWith("nyx")) return k;
     return keyPrefix + k;
   }
+  // ---- sensitive keys: memory-only, never persisted --------------------
+  // The staged web E2EE code stores its ECDH private JWK in localStorage
+  // (nyx.e2ee.ecdh.v2.<user>); identity.html also keeps a plaintext seed
+  // (nyx_msg_seed_v1_<user>_open) and the demo DB (nyx.demo.db.v1, holds
+  // TOTP secrets). In the native client none of these may persist in
+  // WebView storage: the encrypted Rust vault is the source of truth for
+  // the identity JWK, and JS only ever sees it in memory for the session.
+  // Reads/writes of sensitive keys are served from this Map; the
+  // underlying storage is never written. Legacy persisted copies are
+  // migrated (verify-then-delete) by syncIdentityJwk below and are
+  // hidden from enumeration meanwhile.
+  const sensitiveMemory = new Map();
+  const SENSITIVE_RE = /^(nyx\.e2ee\.ecdh\.v2\.|nyx_msg_seed_v1_.*_open$|nyx\.demo\.db\.v1$)/;
+  function isSensitiveKey(key) { return SENSITIVE_RE.test(String(key)); }
+  // Raw underlying access (pre-wrap), for legacy migration only.
+  const rawLocal = {
+    get: window.localStorage.getItem.bind(window.localStorage),
+    remove: window.localStorage.removeItem.bind(window.localStorage),
+    key: window.localStorage.key.bind(window.localStorage),
+  };
+  function clearSensitiveMemory() { sensitiveMemory.clear(); }
   function wrapStorage(storage) {
-    if (!storage || !keyPrefix) return;
+    if (!storage) return;
     const origGet = storage.getItem.bind(storage);
     const origSet = storage.setItem.bind(storage);
     const origRemove = storage.removeItem.bind(storage);
@@ -49,16 +70,27 @@
       for (let i = 0; ; i++) {
         const k = origKey(i);
         if (k === null) break;
-        if (k.startsWith(keyPrefix)) out.push(k.slice(keyPrefix.length));
-        else if (!k.startsWith("nyx@")) out.push(k);
+        const logical = keyPrefix && k.startsWith(keyPrefix) ? k.slice(keyPrefix.length)
+          : (!k.startsWith("nyx@") ? k : null);
+        if (logical === null || isSensitiveKey(logical)) continue;
+        out.push(logical);
       }
+      for (const k of sensitiveMemory.keys()) if (!out.includes(k)) out.push(k);
       return out;
     };
     try {
       Object.defineProperties(storage, {
-        getItem: { value: (k) => origGet(mapKey(k)), configurable: true },
-        setItem: { value: (k, v) => origSet(mapKey(k), String(v)), configurable: true },
-        removeItem: { value: (k) => origRemove(mapKey(k)), configurable: true },
+        getItem: { value: (k) => isSensitiveKey(k)
+          ? (sensitiveMemory.has(String(k)) ? sensitiveMemory.get(String(k)) : null)
+          : origGet(mapKey(k)), configurable: true },
+        setItem: { value: (k, v) => {
+          if (isSensitiveKey(k)) { sensitiveMemory.set(String(k), String(v)); return; }
+          origSet(mapKey(k), String(v));
+        }, configurable: true },
+        removeItem: { value: (k) => {
+          if (isSensitiveKey(k)) { sensitiveMemory.delete(String(k)); return; }
+          origRemove(mapKey(k));
+        }, configurable: true },
         key: { value: (i) => visibleKeys()[i] ?? null, configurable: true },
         length: { get: () => visibleKeys().length, configurable: true },
       });
@@ -105,8 +137,27 @@
   let readyResolve;
   const ready = new Promise((resolve) => { readyResolve = resolve; });
 
+  // Bridge contract version. Staged frontend checks this + capabilities
+  // and degrades gracefully instead of assuming a native feature exists.
+  const BRIDGE_VERSION = 2;
+  const CAPABILITIES = invoke
+    ? ["relay-request", "relay-upload", "relay-download", "open-external",
+       "session-state", "vault-session", "identity-jwk"]
+    : [];
+  function requireCap(cap) {
+    if (!CAPABILITIES.includes(cap)) {
+      const err = new Error("native capability unavailable: " + cap +
+        " (bridge v" + BRIDGE_VERSION + ")");
+      err.code = "CAPABILITY_UNAVAILABLE"; err.capability = cap;
+      throw err;
+    }
+  }
   const native = {
     available: Boolean(invoke),
+    version: BRIDGE_VERSION,
+    capabilities: CAPABILITIES.slice(),
+    hasCapability: (cap) => CAPABILITIES.includes(cap),
+    requireCapability: requireCap,
     sentinel: SENTINEL,
     profileId,
     // Placeholder base for staged URL derivations. It is the real relay
@@ -125,7 +176,7 @@
 
     /** Relay JSON request. Resolves {status, body} (body = envelope). */
     async request(method, path, body, opts = {}) {
-      if (!invoke) throw new Error("native bridge unavailable");
+      requireCap("relay-request");
       await ready;
       return invoke("relay_request", {
         method: String(method).toUpperCase(),
@@ -136,7 +187,7 @@
     },
     /** Raw attachment upload. Resolves {status, body}. */
     async upload(path, blob, { filename, contentType, isVoice } = {}) {
-      if (!invoke) throw new Error("native bridge unavailable");
+      requireCap("relay-upload");
       await ready;
       const bytes = new Uint8Array(await blob.arrayBuffer());
       return invoke("relay_upload_raw", {
@@ -149,7 +200,7 @@
     },
     /** Authenticated download -> Blob (bridge turns it into a blob URL). */
     async downloadBlob(urlOrPath) {
-      if (!invoke) throw new Error("native bridge unavailable");
+      requireCap("relay-download");
       await ready;
       const res = await invoke("relay_download", { path: apiPathFromUrl(urlOrPath) });
       if (res.status < 200 || res.status >= 300) {
@@ -161,11 +212,11 @@
       return URL.createObjectURL(await native.downloadBlob(urlOrPath));
     },
     async openExternal(url) {
-      if (!invoke) throw new Error("native bridge unavailable");
+      requireCap("open-external");
       return invoke("open_external", { url: String(url) });
     },
     async sessionState() {
-      if (!invoke) throw new Error("native bridge unavailable");
+      requireCap("session-state");
       session = await invoke("session_state");
       if (session?.relay_base) relayBase = session.relay_base;
       return session;
@@ -176,10 +227,16 @@
         await native.request("POST", "/api/v3/auth/logout", {});
       } catch (e) { /* still clear locally below */ }
       if (invoke) { try { await invoke("clear_session"); } catch (e) { /* ignore */ } }
+      clearSensitiveMemory();
       wipeSentinelSession();
     },
+    /** Drop in-memory private-key material (vault lock / logout). */
+    clearSensitiveMemory,
+    /** Migration state: ok|migrated|pending|conflict|locked|none. */
+    get identityMigration() { return identityMigrationState; },
     // Exposed for node contract tests.
-    _test: { mapKey, apiPathFromUrl, bytesToB64, b64ToBytes },
+    _test: { mapKey, apiPathFromUrl, bytesToB64, b64ToBytes, requireCap, BRIDGE_VERSION, CAPABILITIES,
+      isSensitiveKey, sensitiveKeys: () => [...sensitiveMemory.keys()] },
   };
   window.__NYX_NATIVE__ = native;
 
@@ -211,34 +268,114 @@
     }
   }
 
-  // ---- E2EE identity JWK sync with the vault ---------------------------
-  // The web E2EE code keeps its ECDH JWK in localStorage. After a
-  // .nyxkey import the vault copy seeds it (only when absent — never
-  // overwrite a locally generated key); a locally generated key is
-  // stored back into the vault once, so it can be exported later.
+  // ---- E2EE identity JWK: vault is source of truth --------------------
+  // The private JWK is seeded into memory only (sensitiveMemory via the
+  // storage wrapper); it is never written to WebView localStorage.
+  // Legacy persisted copies (pre-v0.1.1) are migrated transactionally:
+  // store into the vault, read back and compare, and only then delete
+  // the legacy copy. Any failure leaves the legacy copy untouched and
+  // the key usable from memory; the periodic retry re-attempts. An
+  // identity is never regenerated or discarded here: if the vault and a
+  // legacy copy hold different keys, the legacy (locally used) key stays
+  // in memory, the persisted copy is kept, and state reports "conflict"
+  // for the shell to surface instead of silently picking one.
+  let identityMigrationState = "none";
+  function sameJwk(a, b) {
+    return Boolean(a && b && a.x === b.x && a.y === b.y &&
+      (a.d === undefined || b.d === undefined || a.d === b.d));
+  }
+  function seedMemoryJwk(lsKey, privateJwk, publicJwk) {
+    sensitiveMemory.set(lsKey, JSON.stringify({
+      publicKey: publicJwk, privateKey: privateJwk, alg: "P-256", created: Date.now(),
+    }));
+  }
   async function syncIdentityJwk(s) {
     if (!invoke || !s?.authenticated || !s.username) return;
     const lsKey = "nyx.e2ee.ecdh.v2." + String(s.username).toLowerCase();
-    let local = null;
-    try { local = JSON.parse(window.localStorage.getItem(lsKey) || "null"); } catch (e) { /* ignore */ }
+    // Legacy persisted copy (namespaced, or unprefixed from older builds).
+    let legacy = null, legacyRawKey = null;
+    for (const candidate of [mapKey(lsKey), lsKey]) {
+      try {
+        const parsed = JSON.parse(rawLocal.get(candidate) || "null");
+        if (parsed?.privateKey && parsed?.publicKey) { legacy = parsed; legacyRawKey = candidate; break; }
+      } catch (e) { /* ignore */ }
+    }
+    let memory = null;
+    try { memory = JSON.parse(sensitiveMemory.get(lsKey) || "null"); } catch (e) { /* ignore */ }
+    let fromVault = null;
     try {
-      const fromVault = await invoke("identity_jwk");
-      if (fromVault && !local) {
-        window.localStorage.setItem(lsKey, JSON.stringify({
-          publicKey: fromVault.public_jwk,
-          privateKey: fromVault.private_jwk,
-          alg: "P-256",
-          created: Date.now(),
-        }));
-        return;
-      }
-      if (!fromVault && local?.privateKey && local?.publicKey) {
+      fromVault = await invoke("identity_jwk");
+    } catch (e) {
+      // Vault locked/corrupt: fail closed for persistence, keep any
+      // existing key usable from memory, never delete the legacy copy.
+      identityMigrationState = "locked";
+      if (!memory && legacy) seedMemoryJwk(lsKey, legacy.privateKey, legacy.publicKey);
+      return;
+    }
+    const local = memory?.privateKey ? memory : legacy;
+    if (fromVault && local && !sameJwk(fromVault.private_jwk, local.privateKey)) {
+      identityMigrationState = "conflict";
+      if (!memory) seedMemoryJwk(lsKey, legacy.privateKey, legacy.publicKey);
+      return;
+    }
+    if (fromVault) {
+      if (!memory) seedMemoryJwk(lsKey, fromVault.private_jwk, fromVault.public_jwk);
+      if (legacyRawKey) { // verified identical above: safe to delete
+        try { rawLocal.remove(legacyRawKey); } catch (e) { /* retry next sync */ }
+        identityMigrationState = "migrated";
+      } else identityMigrationState = "ok";
+      return;
+    }
+    if (local?.privateKey && local?.publicKey) {
+      // Newly generated (memory) or legacy key: persist to vault, verify
+      // by read-back, then delete any legacy persisted copy.
+      try {
         await invoke("store_identity_jwk", {
-          privateJwk: local.privateKey,
-          publicJwk: local.publicKey,
+          privateJwk: local.privateKey, publicJwk: local.publicKey,
         });
+        const verify = await invoke("identity_jwk");
+        if (!verify || !sameJwk(verify.private_jwk, local.privateKey)) {
+          identityMigrationState = "pending"; // legacy kept; retry later
+          if (!memory) seedMemoryJwk(lsKey, legacy.privateKey, legacy.publicKey);
+          return;
+        }
+        if (!memory) seedMemoryJwk(lsKey, local.privateKey, local.publicKey);
+        if (legacyRawKey) { try { rawLocal.remove(legacyRawKey); } catch (e) { /* ignore */ } }
+        identityMigrationState = legacyRawKey ? "migrated" : "ok";
+      } catch (e) {
+        identityMigrationState = "pending";
+        if (!memory && legacy) seedMemoryJwk(lsKey, legacy.privateKey, legacy.publicKey);
       }
-    } catch (e) { /* vault locked or no bundle: E2EE falls back to local key */ }
+      return;
+    }
+    identityMigrationState = "none"; // frontend will generate; picked up by retry
+  }
+  // Legacy plaintext seed / demo-DB copies: move to memory, delete the
+  // persisted copy. The seed's encrypted copy (nyx_msg_seed_v1_<user>)
+  // remains, and the demo DB is disabled in native staging, so neither
+  // deletion can discard an identity.
+  function migrateLegacySensitive() {
+    const rawKeys = [];
+    try {
+      for (let i = 0; ; i++) {
+        const k = rawLocal.key(i);
+        if (k === null) break;
+        rawKeys.push(k);
+      }
+    } catch (e) { /* ignore */ }
+    for (const rawKey of rawKeys) {
+      const logical = keyPrefix && rawKey.startsWith(keyPrefix)
+        ? rawKey.slice(keyPrefix.length) : rawKey;
+      // E2EE JWK legacy copies are handled transactionally above.
+      if (!isSensitiveKey(logical) || logical.startsWith("nyx.e2ee.ecdh.v2.")) continue;
+      try {
+        const v = rawLocal.get(rawKey);
+        if (v !== null && v !== undefined && !sensitiveMemory.has(logical)) {
+          sensitiveMemory.set(logical, v);
+        }
+        rawLocal.remove(rawKey);
+      } catch (e) { /* ignore */ }
+    }
   }
 
   // ---- init: session state, gating, seeding ----------------------------
@@ -265,6 +402,7 @@
       else if (isStagedPage) wipeSentinelSession();
       document.dispatchEvent(new CustomEvent("nyx:native-session", { detail: s }));
       readyResolve(s);
+      migrateLegacySensitive();
       syncIdentityJwk(s);
       // The frontend may generate its E2EE key after boot; pick it up.
       let tries = 0;

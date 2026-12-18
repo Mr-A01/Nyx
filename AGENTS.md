@@ -14,7 +14,7 @@ You are operating inside the NYX repository as part of the persistent engineerin
 9. Report incomplete work, uncertainty, skipped tests, and remaining risks honestly.
 
 ## 1. Project Overview & Verified Architecture
-NYX is a Federated E2EE Messenger Relay built with a hexagonal modular PHP architecture. It runs on PHP 8.3+ FPM with an Nginx web server via FastCGI. Data persistence uses SQLite (`storage/data/` or `data/`).
+NYX is a Federated E2EE Messenger Relay built with a hexagonal modular PHP architecture. It runs on PHP 8.3+ FPM with an Nginx web server via FastCGI. Data persistence is JSON files via FileStore under the data dir (`storage/data/` or `data/`) — not SQLite (QA-verified 18 Dec 2026).
 
 ## 2. Important Repository Paths
 - **Public Document Root**: `public/`

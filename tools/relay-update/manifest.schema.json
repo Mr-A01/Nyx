@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NYX relay update manifest v1",
+  "type": "object",
+  "required": ["schema", "version", "channel", "released_at_utc", "artifacts"],
+  "properties": {
+    "schema": { "const": 1 },
+    "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
+    "channel": { "type": "string", "enum": ["stable", "security"] },
+    "released_at_utc": { "type": "string", "format": "date-time" },
+    "min_from_version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
+    "migration_notes": { "type": "string" },
+    "artifacts": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "required": ["url", "sha256"],
+        "properties": {
+          "url": { "type": "string", "pattern": "^https://" },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    }
+  }
+}

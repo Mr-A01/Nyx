@@ -162,33 +162,12 @@ let __nyxLive=null;`, 1],
    "/* native: session handoff via bridge vault state, never the URL */", 1],
   // Demo-DB auth fallback: a relay failure must surface, never silently
   // create/authenticate a local demo account.
-  ["disable demo register fallback",
-   /\/\/ offline fallback to local demo store/g,
-   "throw e; /* native: no demo-DB fallback */", 1],
-  ["disable demo login fallback",
-   /\/\/ local fallback\n/g,
-   "throw e; /* native: no demo-DB fallback */\n", 1],
-  ["disable demo TOTP fallback (relay has no MFA endpoint)",
-   /const rl = rateLimit\('mfa:' \+ username, 6, 20000\);/g,
-   "throw Object.assign(new Error('TOTP verification is not available on this relay'), { code: 'INVALID' });\n    const rl = rateLimit('mfa:' + username, 6, 20000);", 1],
-  ["disable demo recovery-code fallback",
-   /const rl = rateLimit\('rc:' \+ username, 6, 20000\);/g,
-   "throw Object.assign(new Error('Recovery-code verification is not available on this relay'), { code: 'INVALID_CODE' });\n    const rl = rateLimit('rc:' + username, 6, 20000);", 1],
-  ["disable demo email-code send fallback",
-   /\/\/ local demo fallback preserved below via original path - simplified/g,
-   "throw e; /* native: no demo-DB fallback */", 1],
-  ["disable demo email-code confirm fallback",
-   /\} catch \(e\) \{\n      const db = dbLoad\(\);\n      const rec = \(db\.emails/g,
-   "} catch (e) {\n      throw e; /* native: no demo-DB fallback */\n      const db = dbLoad();\n      const rec = (db.emails", 1],
-  // Username availability must ask the relay, not the demo DB.
-  ["checkUsername -> relay lookup",
-   /const db = dbLoad\(\);\n    return \{ status: db\.users\[u\] \? 'taken' : 'available' \};/g,
-   `try {
-      await nyxFetch('GET', 'api/v3/identity/username?username=' + encodeURIComponent(u));
-      return { status: 'taken' };
-    } catch (e) {
-      return { status: e && e.http === 404 ? 'available' : 'available' };
-    }`, 1],
+  ["force demo auth off in native client",
+   /const NYX_DEMO = \(\(\) => \{/g,
+   "const NYX_DEMO = false; const _NYX_DEMO_UNUSED = (() => {", 1],
+  // Demo fallbacks in public/identity.html are gated by NYX_DEMO
+  // (forced false above); TOTP/recovery/email now have real relay
+  // endpoints, so no functionality is stripped here.
   // The demo-DB mirror must not persist password verifiers / TOTP secrets.
   ["demo mirror: no password verifier at rest",
    /\n        pwhash: pwhashStr, secondaryHash/g,
@@ -208,7 +187,7 @@ const forbidden = {
     "fetch(base + rel", "new XMLHttpRequest", "fetch(ent.src", "fetch(src,", "fetch(url,",
   ],
   "identity.html": [
-    "api.pwnedpasswords.com", "cloudflareinsights",
+    "api.pwnedpasswords.com", "cloudflareinsights", "const NYX_DEMO = (() =>",
     "serviceWorker.register('sw.js", "fetch(b+path",
   ],
 };

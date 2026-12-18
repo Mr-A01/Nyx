@@ -6,6 +6,51 @@ const $ = (id) => document.getElementById(id);
 let editingId = null;
 let vault = { exists: false, unlocked: false };
 
+// Automatic relay selection status. The native core owns registry fetch,
+// validation and scoring (client/core/src/selection.rs); the shell only
+// displays the last cached registry summary the native side stored.
+// No cached registry = explicit manual-only state, never a fake relay.
+async function refreshAutoRelay() {
+  const el = $("auto-relay-status");
+  if (!el) return;
+  if (invoke) {
+    try {
+      const r = await invoke("registry_status");
+      try {
+        localStorage.setItem("nyx.registry.cache", JSON.stringify({
+          generated_at_utc: r.generated_at_utc,
+          relays: Array.from({ length: r.total || 0 }, (_, i) => ({ status: i < (r.online || 0) ? "online" : "offline" })),
+        }));
+      } catch { /* cache summary only */ }
+      if (r.source === "none") {
+        el.textContent = "No relay registry available yet. Add a server manually below; automatic selection starts once a verified registry is reachable.";
+        return;
+      }
+      el.textContent = `Registry (${r.source}${r.stale ? ", stale" : ""}): ${r.online} relay(s) online of ${r.total} known`
+        + (r.generated_at_utc ? `, updated ${r.generated_at_utc}` : "")
+        + (r.selected ? `. Automatic selection: ${r.selected.name || r.selected.id} (${r.selected.url}).` : ". No eligible relay right now.")
+        + (r.error ? ` Last fetch issue: ${r.error}` : "");
+      return;
+    } catch { /* fall through to cached summary */ }
+  }
+  try {
+    const raw = localStorage.getItem("nyx.registry.cache");
+    if (!raw) {
+      el.textContent = "No relay registry cached yet. Add a server manually below; automatic selection starts once a verified registry is available.";
+      return;
+    }
+    const reg = JSON.parse(raw);
+    const online = (reg.relays || []).filter((r) => r.status === "online").length;
+    const generated = reg.generated_at_utc ? Date.parse(reg.generated_at_utc) : NaN;
+    const stale = !Number.isFinite(generated) || Date.now() - generated > 48 * 3600 * 1000;
+    el.textContent = `Registry: ${online} relay(s) online of ${(reg.relays || []).length} known`
+      + (reg.generated_at_utc ? `, updated ${reg.generated_at_utc}` : "")
+      + (stale ? " (stale — showing last known data)" : "") + ".";
+  } catch {
+    el.textContent = "Cached relay registry is unreadable; manual servers below still work.";
+  }
+}
+
 function setError(msg) { $("error").textContent = msg || ""; }
 function setStatus(msg) { $("status").textContent = msg || ""; }
 
@@ -38,9 +83,18 @@ async function refresh() {
   const box = $("servers");
   box.innerHTML = "";
   if (!invoke) { setStatus("Native bridge unavailable (browser preview)."); return; }
-  const profiles = await invoke("list_profiles");
+  let profiles;
+  try {
+    profiles = await invoke("list_profiles");
+  } catch (err) {
+    box.innerHTML = "<p class=\"sub\">Could not load servers. Restart the app; " +
+      "your vault and profiles are stored locally and were not changed.</p>";
+    setError(String(err));
+    return;
+  }
   if (!profiles.length) {
-    box.innerHTML = "<p class=\"sub\">No servers yet. Add one below.</p>";
+    box.innerHTML = "<p class=\"sub\">No servers yet. Add a relay below to sign in. " +
+      "Nothing connects until you add and open a server.</p>";
   }
   for (const p of profiles) {
     const row = document.createElement("div");
@@ -73,7 +127,9 @@ async function refresh() {
         const h = await invoke("test_profile", { id: p.id });
         setStatus(`OK: protocol ${h.protocol}`
           + (h.version ? `, relay ${h.version}` : "")
-          + (h.data_writable === false ? ", data NOT writable" : ""));
+          + (h.data_writable === false ? ", data NOT writable" : "")
+          + (typeof h.active_users === "number" ? `, ${h.active_users} active users` : "")
+          + (typeof h.load_pct === "number" ? `, load ${Math.round(h.load_pct)}%` : ""));
       } catch (err) { setStatus(""); setError(String(err)); }
     };
     const edit = document.createElement("button");
@@ -156,6 +212,7 @@ $("vault-form").addEventListener("submit", async (e) => {
 
 $("vault-lock").addEventListener("click", async () => {
   if (!invoke) return;
+  window.__NYX_NATIVE__?.clearSensitiveMemory();
   await invoke("vault_lock");
   setStatus("Vault locked.");
   await refreshVault();
@@ -223,4 +280,9 @@ $("export-form").addEventListener("submit", async (e) => {
   }
 });
 
+window.addEventListener("offline", () =>
+  setStatus("You are offline. Servers stay saved; sign-in needs a connection."));
+window.addEventListener("online", () => setStatus("Back online."));
+if (!navigator.onLine) setStatus("You are offline. Servers stay saved; sign-in needs a connection.");
+refreshAutoRelay();
 refreshVault().then(refresh).catch((err) => setError(String(err)));

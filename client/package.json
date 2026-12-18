@@ -1,6 +1,6 @@
 {
   "name": "nyx-client",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "license": "UNLICENSED",
   "description": "NYX cross-platform client (Tauri 2). Proprietary — see repository README.",

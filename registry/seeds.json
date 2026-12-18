@@ -1,0 +1,5 @@
+{
+  "comment": "Trusted relay seed list, edited by administrators only (pull request review). The relay-monitor workflow health-checks these relays and publishes registry/relays.json; it never adds relays on its own. A relay enters the registry only by being added here after operator identity/trust is established out of band. Fields: id (stable), url (public https base), name, region (null if unknown), enabled, trust (verified|unverified), min_client (null if none). No secrets ever belong in this file.",
+  "relays": [],
+  "schema": 1
+}

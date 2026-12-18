@@ -54,10 +54,9 @@ final class FederationController
                 return false;
             }
         }
+        // parse_url() only yields a port in 1..65535 (out-of-range ports make
+        // it return false, handled above); the defaults are 443/80.
         $port = (int)($parts['port'] ?? ($scheme === 'https' ? 443 : 80));
-        if ($port < 1 || $port > 65535) {
-            return false;
-        }
         // Disallow non-standard high-risk internal ports optionally — allow 80/443/8080/8443
         if (!in_array($port, [80, 443, 8080, 8443], true) && $port < 1024) {
             return false;

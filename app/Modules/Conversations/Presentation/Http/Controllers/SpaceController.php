@@ -136,8 +136,9 @@ final class SpaceController {
         if ($authUser === '' && $owner === '') {
             return ApiEnvelope::error('unauthorized', 401);
         }
-        // Never create owner-less spaces
-        if ($owner === '' && $authUser !== '') $owner = $authUser;
+        // $owner is non-empty here: it is $authUser when authenticated, else the
+        // body owner, and the both-empty case returned 401 above. Spaces are
+        // therefore never created owner-less.
         if ($name === '') return ApiEnvelope::error('name required', 422);
         $type = strtolower(trim((string)($b['type'] ?? 'group')));
         if (!in_array($type, ['group', 'channel'], true)) $type = 'group';

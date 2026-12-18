@@ -6,7 +6,7 @@
 - Rate limiting on sensitive endpoints (login, registration).
 
 ## E2EE & Cryptography
-- Sodium-based end-to-end encryption for message payloads.
+- Message E2EE is WebCrypto ECDH P-256 + AES-256-GCM with static identity keys (see root SECURITY.md for exact scheme/limits; no libsodium/X25519/double-ratchet in the messenger).
 - Strict validation of message integrity and signatures.
 - No plaintext storage of sensitive cryptographic materials or master keys.
 - No hardcoded secrets or default test tokens in production code.

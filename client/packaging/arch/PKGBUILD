@@ -1,0 +1,20 @@
+# Maintainer: MHDLabs
+pkgname=nyx-client
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="NYX federated E2EE messenger client (Tauri)"
+arch=('x86_64')
+url="https://github.com/MHDLabs/Nyx"
+license=('custom:proprietary')
+depends=('webkit2gtk-4.1' 'gtk3')
+# CI stages the prebuilt binary + desktop file + icon into $srcdir.
+source=()
+sha256sums=()
+
+package() {
+  install -Dm755 "$srcdir/nyx-client" "$pkgdir/usr/bin/nyx-client"
+  install -Dm644 "$srcdir/nyx-client.desktop" \
+    "$pkgdir/usr/share/applications/nyx-client.desktop"
+  install -Dm644 "$srcdir/nyx-client.png" \
+    "$pkgdir/usr/share/icons/hicolor/512x512/apps/nyx-client.png"
+}

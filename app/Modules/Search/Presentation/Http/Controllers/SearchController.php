@@ -288,12 +288,7 @@ final class SearchController {
         $messages = [];
         try {
             $m = $this->messages($r);
-            // JsonResponse body
-            if (method_exists($m, 'getContent')) {
-                $md = json_decode((string)$m->getContent(), true);
-            } else {
-                $md = null;
-            }
+            $md = json_decode($m->content(), true);
             if (is_array($md)) {
                 $messages = $md['data']['hits'] ?? $md['data']['messages'] ?? [];
             }

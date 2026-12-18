@@ -175,14 +175,13 @@ final class IdentityController
         }
 
         $row = $this->store()->get("identity/usernames/{$u}.json");
-        // Constant-time style: always hash something if missing to reduce timing signal
-        if (!$row || empty($row['password_hash'])) {
-            password_verify($pw, '$2y$10$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUV'); // dummy
-            $this->recordLoginFailure($lockKey, $now);
-            return ApiEnvelope::error('invalid credentials', 401);
-        }
-
-        if (!password_verify($pw, (string)$row['password_hash'])) {
+        // Constant-time style: verify against a dummy bcrypt hash when the
+        // account is missing so timing does not reveal whether it exists.
+        $known = is_array($row) && !empty($row['password_hash']);
+        $hash = $known
+            ? (string)$row['password_hash']
+            : '$2y$10$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUV';
+        if (!password_verify($pw, $hash) || !$known) {
             $this->recordLoginFailure($lockKey, $now);
             return ApiEnvelope::error('invalid credentials', 401);
         }

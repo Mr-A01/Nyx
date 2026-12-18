@@ -680,7 +680,7 @@ const CryptoSvc = {
       throw err;
     }
   },
-  /* Server verifier: send password to relay for Argon2id; locally store PBKDF2 marker for offline demo only */
+  /* Local PBKDF2-HMAC-SHA256 marker for the offline demo only. The relay receives the password at register/login and hashes it server-side (password_hash). */
   async pwhashStr(password) {
     const salt = this.randomBytes(16);
     const key = await this.deriveKey(password, salt, 3, 64);
@@ -702,7 +702,7 @@ const CryptoSvc = {
       const b64 = (u8) => btoa(String.fromCharCode(...u8)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
       return b64(bits) === expect;
     }
-    // Argon2 hashes are server-side only — client cannot verify offline
+    // Server-side password hashes cannot be verified offline by the client
     if (hashStr.startsWith('$argon2')) return false;
     return false;
   },
@@ -797,6 +797,19 @@ async function enterChatApp(sess, password) {
     try { if (!user) user = localStorage.getItem('nyx.identity.username') || ''; } catch (e) {}
     // Also try in-memory session if present
     try { if (!tok && typeof session !== 'undefined' && session) { tok = session.token || session.session || ''; user = session.username || user; } } catch (e) {}
+    // Native shell: hand the session over via the bridge; the token must
+    // never appear in a URL there. Web keeps the existing hash handoff.
+    const native = (typeof window !== 'undefined' && window.__NYX_NATIVE__ && window.__NYX_NATIVE__.available)
+      ? window.__NYX_NATIVE__ : null;
+    if (native) {
+      try {
+        if (typeof native.setSessionHandoff === 'function') native.setSessionHandoff({ token: tok, username: user });
+        else if (typeof native.sessionHandoff === 'function') native.sessionHandoff({ token: tok, username: user });
+        else native.session = { token: tok, username: user };
+      } catch (e) {}
+      location.href = base + 'client.html#from=identity&login=ok';
+      return;
+    }
     let hash = '#from=identity&login=ok';
     if (tok) hash += '&t=' + encodeURIComponent(tok);
     if (user) hash += '&u=' + encodeURIComponent(user);
@@ -851,7 +864,9 @@ const NYXID = {
   OPS_MIN: 1, OPS_MAX: 32,
   MEM_MIN_KIB: 8192, MEM_MAX_KIB: 1048576,        // 8 MiB .. 1 GiB
   CT_MAX: 1024 * 1024,
-  // Generation parameters (libsodium INTERACTIVE limits)
+  // Generation parameters: ops maps to PBKDF2-HMAC-SHA256 iterations
+  // (clamp(ops*100000, 100000, 600000) = 200000 here); memKiB is stored
+  // in the header for format compatibility but is not used by the KDF.
   GEN_OPS: 2, GEN_MEM_KIB: 65536,
 
   build({ ops, memKiB, salt, nonce, ct }) {
@@ -922,6 +937,466 @@ const NYXID = {
     return obj;
   },
 };
+
+/* .nyxkey export: passphrase-encrypted E2EE identity bundle.
+   Format matches client/core/src/bundle.rs + vault.rs exactly:
+   JSON {magic:"NYXVAULT1", salt_b64, nonce_b64, ciphertext_b64} where the
+   plaintext is JSON {"bundle":"<IdentityBundle JSON>"} encrypted with
+   Argon2id (m=64 MiB, t=3, p=1, out=32, salt=16) + XChaCha20-Poly1305
+   (nonce=24, AAD="NYXVAULT1").
+   WebCrypto provides neither Argon2id nor XChaCha20-Poly1305, and the
+   vendored libsodium file is wrappers-only (no core), so both are
+   implemented here in pure JS. Verified against the Rust argon2 /
+   chacha20poly1305 crates (see coordinator report). */
+const NyxKeyExport = (() => {
+  const B2_IV_LO = new Uint32Array([0xf3bcc908,0x84caa73b,0xfe94f82b,0x5f1d36f1,0xade682d1,0x2b3e6c1f,0xfb41bd6b,0x137e2179]);
+  const B2_IV_HI = new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]);
+  const SIGMA = [
+    [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],
+    [14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3],
+    [11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4],
+    [7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8],
+    [9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13],
+    [2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9],
+    [12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11],
+    [13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10],
+    [6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5],
+    [10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0],
+  ];
+  // 64-bit words are stored interleaved [lo,hi] in Uint32Arrays.
+  function add64(out, oi, alo, ahi, blo, bhi) {
+    const s = alo + blo;
+    out[oi] = s >>> 0;
+    out[oi + 1] = (ahi + bhi + Math.floor(s / 4294967296)) >>> 0;
+  }
+  function rotr64(out, oi, lo, hi, n) {
+    if (n === 32) { out[oi] = hi; out[oi + 1] = lo; }
+    else if (n < 32) {
+      out[oi] = ((lo >>> n) | (hi << (32 - n))) >>> 0;
+      out[oi + 1] = ((hi >>> n) | (lo << (32 - n))) >>> 0;
+    } else {
+      const m = n - 32;
+      out[oi] = ((hi >>> m) | (lo << (32 - m))) >>> 0;
+      out[oi + 1] = ((lo >>> m) | (hi << (32 - m))) >>> 0;
+    }
+  }
+  function mul32(a, b) { // returns [lo,hi] of a*b, a/b uint32
+    const aL = a & 0xffff, aH = a >>> 16, bL = b & 0xffff, bH = b >>> 16;
+    const ll = aL * bL, lh = aL * bH, hl = aH * bL, hh = aH * bH;
+    const mid = (ll >>> 16) + (lh & 0xffff) + (hl & 0xffff);
+    return [(((mid & 0xffff) << 16) | (ll & 0xffff)) >>> 0,
+            (hh + (lh >>> 16) + (hl >>> 16) + (mid >>> 16)) >>> 0];
+  }
+  // Blake2b G (plain additions, message words x/y)
+  function b2G(v, a, b, c, d, xlo, xhi, ylo, yhi) {
+    let t = [0, 0];
+    add64(t, 0, v[a*2], v[a*2+1], v[b*2], v[b*2+1]); add64(v, a*2, t[0], t[1], xlo, xhi);
+    rotr64(v, d*2, v[d*2] ^ v[a*2], v[d*2+1] ^ v[a*2+1], 32);
+    add64(v, c*2, v[c*2], v[c*2+1], v[d*2], v[d*2+1]);
+    rotr64(v, b*2, v[b*2] ^ v[c*2], v[b*2+1] ^ v[c*2+1], 24);
+    add64(t, 0, v[a*2], v[a*2+1], v[b*2], v[b*2+1]); add64(v, a*2, t[0], t[1], ylo, yhi);
+    rotr64(v, d*2, v[d*2] ^ v[a*2], v[d*2+1] ^ v[a*2+1], 16);
+    add64(v, c*2, v[c*2], v[c*2+1], v[d*2], v[d*2+1]);
+    rotr64(v, b*2, v[b*2] ^ v[c*2], v[b*2+1] ^ v[c*2+1], 63);
+  }
+  function blake2b(outLen, parts) {
+    let total = 0; for (const p of parts) total += p.length;
+    const data = new Uint8Array(total);
+    let off = 0; for (const p of parts) { data.set(p, off); off += p.length; }
+    const h = new Uint32Array(16);
+    for (let i = 0; i < 8; i++) { h[i*2] = B2_IV_LO[i]; h[i*2+1] = B2_IV_HI[i]; }
+    h[0] ^= 0x01010000 ^ outLen; // keylen 0, fanout 1, depth 1
+    const v = new Uint32Array(32);
+    const m = new Uint32Array(32);
+    let pos = 0;
+    const compress = (blockOff, counter, last) => {
+      for (let i = 0; i < 16; i++) {
+        const o = blockOff + i * 8;
+        m[i*2] = (data[o] | (data[o+1] << 8) | (data[o+2] << 16) | (data[o+3] << 24)) >>> 0;
+        m[i*2+1] = (data[o+4] | (data[o+5] << 8) | (data[o+6] << 16) | (data[o+7] << 24)) >>> 0;
+      }
+      for (let i = 0; i < 8; i++) { v[i*2] = h[i*2]; v[i*2+1] = h[i*2+1]; v[(i+8)*2] = B2_IV_LO[i]; v[(i+8)*2+1] = B2_IV_HI[i]; }
+      v[24] ^= counter >>> 0; v[25] ^= Math.floor(counter / 4294967296) >>> 0;
+      if (last) { v[28] ^= 0xffffffff; v[29] ^= 0xffffffff; }
+      for (let r = 0; r < 12; r++) {
+        const s = SIGMA[r % 10];
+        b2G(v, 0, 4, 8, 12, m[s[0]*2], m[s[0]*2+1], m[s[1]*2], m[s[1]*2+1]);
+        b2G(v, 1, 5, 9, 13, m[s[2]*2], m[s[2]*2+1], m[s[3]*2], m[s[3]*2+1]);
+        b2G(v, 2, 6, 10, 14, m[s[4]*2], m[s[4]*2+1], m[s[5]*2], m[s[5]*2+1]);
+        b2G(v, 3, 7, 11, 15, m[s[6]*2], m[s[6]*2+1], m[s[7]*2], m[s[7]*2+1]);
+        b2G(v, 0, 5, 10, 15, m[s[8]*2], m[s[8]*2+1], m[s[9]*2], m[s[9]*2+1]);
+        b2G(v, 1, 6, 11, 12, m[s[10]*2], m[s[10]*2+1], m[s[11]*2], m[s[11]*2+1]);
+        b2G(v, 2, 7, 8, 13, m[s[12]*2], m[s[12]*2+1], m[s[13]*2], m[s[13]*2+1]);
+        b2G(v, 3, 4, 9, 14, m[s[14]*2], m[s[14]*2+1], m[s[15]*2], m[s[15]*2+1]);
+      }
+      for (let i = 0; i < 8; i++) { h[i*2] ^= v[i*2] ^ v[(i+8)*2]; h[i*2+1] ^= v[i*2+1] ^ v[(i+8)*2+1]; }
+    };
+    // process all but final block
+    while (total - pos > 128) { pos += 128; compress(pos - 128, pos, false); }
+    const lastBlock = new Uint8Array(128);
+    lastBlock.set(data.subarray(pos));
+    const padded = new Uint8Array(Math.max(total, pos + 128));
+    padded.set(data); padded.set(lastBlock, pos);
+    {
+      const blockOff = pos;
+      for (let i = 0; i < 16; i++) {
+        const o = blockOff + i * 8;
+        m[i*2] = (padded[o] | (padded[o+1] << 8) | (padded[o+2] << 16) | (padded[o+3] << 24)) >>> 0;
+        m[i*2+1] = (padded[o+4] | (padded[o+5] << 8) | (padded[o+6] << 16) | (padded[o+7] << 24)) >>> 0;
+      }
+      for (let i = 0; i < 8; i++) { v[i*2] = h[i*2]; v[i*2+1] = h[i*2+1]; v[(i+8)*2] = B2_IV_LO[i]; v[(i+8)*2+1] = B2_IV_HI[i]; }
+      v[24] ^= total >>> 0; v[25] ^= Math.floor(total / 4294967296) >>> 0;
+      v[28] ^= 0xffffffff; v[29] ^= 0xffffffff;
+      for (let r = 0; r < 12; r++) {
+        const s = SIGMA[r % 10];
+        b2G(v, 0, 4, 8, 12, m[s[0]*2], m[s[0]*2+1], m[s[1]*2], m[s[1]*2+1]);
+        b2G(v, 1, 5, 9, 13, m[s[2]*2], m[s[2]*2+1], m[s[3]*2], m[s[3]*2+1]);
+        b2G(v, 2, 6, 10, 14, m[s[4]*2], m[s[4]*2+1], m[s[5]*2], m[s[5]*2+1]);
+        b2G(v, 3, 7, 11, 15, m[s[6]*2], m[s[6]*2+1], m[s[7]*2], m[s[7]*2+1]);
+        b2G(v, 0, 5, 10, 15, m[s[8]*2], m[s[8]*2+1], m[s[9]*2], m[s[9]*2+1]);
+        b2G(v, 1, 6, 11, 12, m[s[10]*2], m[s[10]*2+1], m[s[11]*2], m[s[11]*2+1]);
+        b2G(v, 2, 7, 8, 13, m[s[12]*2], m[s[12]*2+1], m[s[13]*2], m[s[13]*2+1]);
+        b2G(v, 3, 4, 9, 14, m[s[14]*2], m[s[14]*2+1], m[s[15]*2], m[s[15]*2+1]);
+      }
+      for (let i = 0; i < 8; i++) { h[i*2] ^= v[i*2] ^ v[(i+8)*2]; h[i*2+1] ^= v[i*2+1] ^ v[(i+8)*2+1]; }
+    }
+    const out = new Uint8Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const word = h[Math.floor(i / 4)];
+      out[i] = (word >>> ((i % 4) * 8)) & 0xff;
+    }
+    return out;
+  }
+  function le32(n) { return new Uint8Array([n & 0xff, (n >>> 8) & 0xff, (n >>> 16) & 0xff, (n >>> 24) & 0xff]); }
+  // Argon2 variable-length hash H'
+  function blake2bLong(outLen, input) {
+    if (outLen <= 64) return blake2b(outLen, [le32(outLen), input]);
+    const out = new Uint8Array(outLen);
+    let v = blake2b(64, [le32(outLen), input]);
+    out.set(v.subarray(0, 32), 0);
+    let pos = 32;
+    while (outLen - pos > 64) {
+      v = blake2b(64, [v]);
+      out.set(v.subarray(0, 32), pos);
+      pos += 32;
+    }
+    const last = blake2b(outLen - pos, [v]);
+    out.set(last, pos);
+    return out;
+  }
+  // Argon2 compression G with modified Blake2 round P (BlaMka f)
+  const _R = new Uint32Array(256), _Z = new Uint32Array(256);
+  function fBlaMka(out, oi, alo, ahi, blo, bhi) {
+    // a + b + 2 * trunc32(a) * trunc32(b), mul32 inlined
+    const aL = alo & 0xffff, aH = alo >>> 16, bL = blo & 0xffff, bH = blo >>> 16;
+    const ll = aL * bL, lh = aL * bH, hl = aH * bL, hh = aH * bH;
+    const mid = (ll >>> 16) + (lh & 0xffff) + (hl & 0xffff);
+    const prodLo = (((mid & 0xffff) << 16) | (ll & 0xffff)) >>> 0;
+    const prodHi = (hh + (lh >>> 16) + (hl >>> 16) + (mid >>> 16)) >>> 0;
+    const sum = alo + blo + prodLo * 2;
+    out[oi] = sum >>> 0;
+    out[oi + 1] = (ahi + bhi + prodHi * 2 + Math.floor(sum / 4294967296)) >>> 0;
+  }
+  function aG(z, idx, a, b, c, d) {
+    const A = idx[a] * 2, B = idx[b] * 2, C = idx[c] * 2, D = idx[d] * 2;
+    fBlaMka(z, A, z[A], z[A+1], z[B], z[B+1]);
+    { const lo = z[D] ^ z[A], hi = z[D+1] ^ z[A+1]; z[D] = hi; z[D+1] = lo; } // rotr32
+    fBlaMka(z, C, z[C], z[C+1], z[D], z[D+1]);
+    { const lo = z[B] ^ z[C], hi = z[B+1] ^ z[C+1]; z[B] = ((lo >>> 24) | (hi << 8)) >>> 0; z[B+1] = ((hi >>> 24) | (lo << 8)) >>> 0; } // rotr24
+    fBlaMka(z, A, z[A], z[A+1], z[B], z[B+1]);
+    { const lo = z[D] ^ z[A], hi = z[D+1] ^ z[A+1]; z[D] = ((lo >>> 16) | (hi << 16)) >>> 0; z[D+1] = ((hi >>> 16) | (lo << 16)) >>> 0; } // rotr16
+    fBlaMka(z, C, z[C], z[C+1], z[D], z[D+1]);
+    { const lo = z[B] ^ z[C], hi = z[B+1] ^ z[C+1]; z[B] = ((lo << 1) | (hi >>> 31)) >>> 0; z[B+1] = ((hi << 1) | (lo >>> 31)) >>> 0; } // rotr63
+  }
+  function permP(z, idx) {
+    aG(z, idx, 0, 4, 8, 12); aG(z, idx, 1, 5, 9, 13);
+    aG(z, idx, 2, 6, 10, 14); aG(z, idx, 3, 7, 11, 15);
+    aG(z, idx, 0, 5, 10, 15); aG(z, idx, 1, 6, 11, 12);
+    aG(z, idx, 2, 7, 8, 13); aG(z, idx, 3, 4, 9, 14);
+  }
+  function compressBlock(prevArr, prevOff, refArr, refOff, outArr, outOff, withXor) {
+    for (let i = 0; i < 256; i++) { _R[i] = prevArr[prevOff + i] ^ refArr[refOff + i]; _Z[i] = _R[i]; }
+    const idx = compressBlock._idx || (compressBlock._idx = new Array(16));
+    for (let row = 0; row < 8; row++) {
+      for (let i = 0; i < 16; i++) idx[i] = row * 16 + i;
+      permP(_Z, idx);
+    }
+    for (let col = 0; col < 8; col++) {
+      for (let i = 0; i < 8; i++) { idx[i*2] = i * 16 + col * 2; idx[i*2+1] = i * 16 + col * 2 + 1; }
+      permP(_Z, idx);
+    }
+    for (let i = 0; i < 256; i++) {
+      let val = _Z[i] ^ _R[i];
+      if (withXor) val ^= outArr[outOff + i];
+      outArr[outOff + i] = val;
+    }
+  }
+  function bytesToBlock(bytes, mem, blockIndex) {
+    const off = blockIndex * 256;
+    for (let i = 0; i < 128; i++) {
+      const o = i * 8;
+      mem[off + i*2] = (bytes[o] | (bytes[o+1] << 8) | (bytes[o+2] << 16) | (bytes[o+3] << 24)) >>> 0;
+      mem[off + i*2 + 1] = (bytes[o+4] | (bytes[o+5] << 8) | (bytes[o+6] << 16) | (bytes[o+7] << 24)) >>> 0;
+    }
+  }
+  function blockToBytes(mem, blockIndex) {
+    const off = blockIndex * 256;
+    const out = new Uint8Array(1024);
+    for (let i = 0; i < 128; i++) {
+      const lo = mem[off + i*2], hi = mem[off + i*2 + 1], o = i * 8;
+      out[o] = lo & 0xff; out[o+1] = (lo >>> 8) & 0xff; out[o+2] = (lo >>> 16) & 0xff; out[o+3] = (lo >>> 24) & 0xff;
+      out[o+4] = hi & 0xff; out[o+5] = (hi >>> 8) & 0xff; out[o+6] = (hi >>> 16) & 0xff; out[o+7] = (hi >>> 24) & 0xff;
+    }
+    return out;
+  }
+  // Argon2id v1.3, single lane (p=1) — exactly the vault.rs parameters.
+  async function argon2id(password, salt, mKiB, passes, outLen, onProgress) {
+    const lanes = 1, type = 2, version = 0x13;
+    const segmentLength = Math.floor(mKiB / (lanes * 4));
+    const totalBlocks = segmentLength * lanes * 4;
+    const laneLength = segmentLength * 4;
+    const h0 = blake2b(64, [
+      le32(lanes), le32(outLen), le32(mKiB), le32(passes), le32(version), le32(type),
+      le32(password.length), password, le32(salt.length), salt, le32(0), le32(0),
+    ]);
+    const mem = new Uint32Array(totalBlocks * 256);
+    for (let lane = 0; lane < lanes; lane++) {
+      bytesToBlock(blake2bLong(1024, concat(h0, le32(0), le32(lane))), mem, lane * laneLength);
+      bytesToBlock(blake2bLong(1024, concat(h0, le32(1), le32(lane))), mem, lane * laneLength + 1);
+    }
+    const zeroBlock = new Uint32Array(256);
+    const inputBlock = new Uint32Array(256);
+    const addressBlock = new Uint32Array(256);
+    const tmpBlock = new Uint32Array(256);
+    let done = 0;
+    const totalWork = passes * totalBlocks;
+    for (let pass = 0; pass < passes; pass++) {
+      for (let slice = 0; slice < 4; slice++) {
+        const dataIndependent = pass === 0 && slice < 2; // Argon2id
+        const startingIndex = (pass === 0 && slice === 0) ? 2 : 0;
+        if (dataIndependent) {
+          inputBlock.fill(0);
+          inputBlock[0] = pass; inputBlock[2] = 0; // lane 0 (lo of word1)
+          inputBlock[4] = slice; inputBlock[6] = totalBlocks;
+          inputBlock[8] = passes; inputBlock[10] = type; inputBlock[12] = 0;
+          if (startingIndex !== 0) nextAddresses();
+        }
+        function nextAddresses() {
+          inputBlock[12] += 1; // counter (lo of word6)
+          compressBlock(zeroBlock, 0, inputBlock, 0, tmpBlock, 0, false);
+          compressBlock(zeroBlock, 0, tmpBlock, 0, addressBlock, 0, false);
+        }
+        for (let i = startingIndex; i < segmentLength; i++) {
+          const curr = slice * segmentLength + i;
+          const prev = curr === 0 ? laneLength - 1 : curr - 1;
+          let j1, j2;
+          if (dataIndependent) {
+            if (i % 128 === 0) nextAddresses();
+            const w = (i % 128) * 2;
+            j1 = addressBlock[w]; j2 = addressBlock[w + 1];
+          } else {
+            j1 = mem[prev * 256]; j2 = mem[prev * 256 + 1];
+          }
+          void j2; // ref lane = j2 % 1 = 0
+          let referenceAreaSize;
+          if (pass === 0) {
+            referenceAreaSize = slice === 0 ? i - 1 : slice * segmentLength + i - 1;
+          } else {
+            referenceAreaSize = laneLength - segmentLength + i - 1;
+          }
+          const rel = mul32(j1, j1)[1];
+          const relPos = referenceAreaSize - 1 - Math.floor(referenceAreaSize * rel / 4294967296);
+          const startPos = pass !== 0 ? (slice === 3 ? 0 : (slice + 1) * segmentLength) : 0;
+          const absPos = (startPos + relPos) % laneLength;
+          compressBlock(mem, prev * 256, mem, absPos * 256, mem, curr * 256, pass !== 0);
+          done++;
+          if ((done & 4095) === 0) {
+            if (onProgress) onProgress(Math.min(1, done / totalWork));
+            await new Promise(r => setTimeout(r, 0));
+          }
+        }
+      }
+    }
+    if (onProgress) onProgress(1);
+    return blake2bLong(outLen, blockToBytes(mem, laneLength - 1));
+  }
+  function concat(...parts) {
+    let n = 0; for (const p of parts) n += p.length;
+    const out = new Uint8Array(n); let o = 0;
+    for (const p of parts) { out.set(p, o); o += p.length; }
+    return out;
+  }
+  // XChaCha20-Poly1305 (RFC 8439 AEAD + HChaCha20)
+  function rotl32(v, n) { return ((v << n) | (v >>> (32 - n))) >>> 0; }
+  function quarter(x, a, b, c, d) {
+    x[a] = (x[a] + x[b]) >>> 0; x[d] = rotl32(x[d] ^ x[a], 16);
+    x[c] = (x[c] + x[d]) >>> 0; x[b] = rotl32(x[b] ^ x[c], 12);
+    x[a] = (x[a] + x[b]) >>> 0; x[d] = rotl32(x[d] ^ x[a], 8);
+    x[c] = (x[c] + x[d]) >>> 0; x[b] = rotl32(x[b] ^ x[c], 7);
+  }
+  function chachaBlock(key, counter, nonce12) {
+    const consts = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574];
+    const st = new Uint32Array(16);
+    st.set(consts, 0);
+    for (let i = 0; i < 8; i++) st[4 + i] = le32read(key, i * 4);
+    st[12] = counter >>> 0;
+    for (let i = 0; i < 3; i++) st[13 + i] = le32read(nonce12, i * 4);
+    const work = new Uint32Array(st);
+    for (let r = 0; r < 10; r++) {
+      quarter(work, 0, 4, 8, 12); quarter(work, 1, 5, 9, 13);
+      quarter(work, 2, 6, 10, 14); quarter(work, 3, 7, 11, 15);
+      quarter(work, 0, 5, 10, 15); quarter(work, 1, 6, 11, 12);
+      quarter(work, 2, 7, 8, 13); quarter(work, 3, 4, 9, 14);
+    }
+    const out = new Uint8Array(64);
+    for (let i = 0; i < 16; i++) {
+      const v = (work[i] + st[i]) >>> 0;
+      out[i*4] = v & 0xff; out[i*4+1] = (v >>> 8) & 0xff; out[i*4+2] = (v >>> 16) & 0xff; out[i*4+3] = (v >>> 24) & 0xff;
+    }
+    return out;
+  }
+  function le32read(bytes, o) {
+    return (bytes[o] | (bytes[o+1] << 8) | (bytes[o+2] << 16) | (bytes[o+3] << 24)) >>> 0;
+  }
+  function hchacha20(key, nonce16) {
+    const consts = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574];
+    const st = new Uint32Array(16);
+    st.set(consts, 0);
+    for (let i = 0; i < 8; i++) st[4 + i] = le32read(key, i * 4);
+    for (let i = 0; i < 4; i++) st[12 + i] = le32read(nonce16, i * 4);
+    for (let r = 0; r < 10; r++) {
+      quarter(st, 0, 4, 8, 12); quarter(st, 1, 5, 9, 13);
+      quarter(st, 2, 6, 10, 14); quarter(st, 3, 7, 11, 15);
+      quarter(st, 0, 5, 10, 15); quarter(st, 1, 6, 11, 12);
+      quarter(st, 2, 7, 8, 13); quarter(st, 3, 4, 9, 14);
+    }
+    const out = new Uint8Array(32);
+    const words = [st[0], st[1], st[2], st[3], st[12], st[13], st[14], st[15]];
+    words.forEach((v, i) => {
+      out[i*4] = v & 0xff; out[i*4+1] = (v >>> 8) & 0xff; out[i*4+2] = (v >>> 16) & 0xff; out[i*4+3] = (v >>> 24) & 0xff;
+    });
+    return out;
+  }
+  function poly1305Tag(msg, key32) {
+    const leBig = (bytes) => {
+      let n = 0n;
+      for (let i = bytes.length - 1; i >= 0; i--) n = (n << 8n) | BigInt(bytes[i]);
+      return n;
+    };
+    const r = leBig(key32.subarray(0, 16)) & 0x0ffffffc0ffffffc0ffffffc0fffffffn;
+    const s = leBig(key32.subarray(16, 32));
+    const p = (1n << 130n) - 5n;
+    let acc = 0n;
+    for (let i = 0; i < msg.length; i += 16) {
+      const chunk = msg.subarray(i, Math.min(i + 16, msg.length));
+      const n = leBig(chunk) + (1n << BigInt(8 * chunk.length));
+      acc = ((acc + n) * r) % p;
+    }
+    let tag = (acc + s) % (1n << 128n);
+    const out = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) { out[i] = Number(tag & 0xffn); tag >>= 8n; }
+    return out;
+  }
+  function xchachaEncrypt(key, nonce24, plaintext, aad) {
+    const subkey = hchacha20(key, nonce24.subarray(0, 16));
+    const nonce12 = new Uint8Array(12);
+    nonce12.set(nonce24.subarray(16, 24), 4);
+    const polyKey = chachaBlock(subkey, 0, nonce12).subarray(0, 32);
+    const ct = new Uint8Array(plaintext.length);
+    let counter = 1;
+    for (let i = 0; i < plaintext.length; i += 64) {
+      const ks = chachaBlock(subkey, counter++, nonce12);
+      const n = Math.min(64, plaintext.length - i);
+      for (let j = 0; j < n; j++) ct[i + j] = plaintext[i + j] ^ ks[j];
+    }
+    const pad = (n) => new Uint8Array((16 - (n % 16)) % 16);
+    const lens = new Uint8Array(16);
+    const dv = new DataView(lens.buffer);
+    dv.setUint32(0, aad.length >>> 0, true); dv.setUint32(8, ct.length >>> 0, true);
+    const macData = concat(aad, pad(aad.length), ct, pad(ct.length), lens);
+    const tag = poly1305Tag(macData, polyKey);
+    return concat(ct, tag);
+  }
+  function b64(bytes) {
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(s);
+  }
+  // Seal an IdentityBundle object exactly as bundle.rs IdentityBundle::seal.
+  async function sealBundle(bundle, passphrase, onProgress) {
+    const salt = new Uint8Array(16); crypto.getRandomValues(salt);
+    const nonce = new Uint8Array(24); crypto.getRandomValues(nonce);
+    const key = await argon2id(new TextEncoder().encode(passphrase), salt, 64 * 1024, 3, 32, onProgress);
+    const plaintext = new TextEncoder().encode(JSON.stringify({ bundle: JSON.stringify(bundle) }));
+    const ct = xchachaEncrypt(key, nonce, plaintext, new TextEncoder().encode('NYXVAULT1'));
+    const file = {
+      magic: 'NYXVAULT1',
+      salt_b64: b64(salt),
+      nonce_b64: b64(nonce),
+      ciphertext_b64: b64(ct),
+    };
+    return new TextEncoder().encode(JSON.stringify(file, null, 2));
+  }
+  return { sealBundle, _argon2id: argon2id, _xchachaEncrypt: xchachaEncrypt, _blake2b: blake2b };
+})();
+
+
+function exportNyxKeyModal(usernameHint) {
+  const hint = String(usernameHint || (typeof session !== 'undefined' && session && session.username) ||
+    localStorage.getItem('nyx.identity.username') || '').toLowerCase();
+  const m = openModal(`
+    <h2>Export E2EE key (.nyxkey)</h2>
+    <p class="mdesc">Exports this device's message-encryption identity (ECDH P-256 private + public key) as a passphrase-encrypted <span class="mono">.nyxkey</span> file for import into the native NYX client. The .nyxid file does <b>not</b> contain this key. Anyone with the .nyxkey file <b>and</b> its passphrase can read your encrypted history and impersonate you — use a strong, separate passphrase and store the file securely. Encryption uses Argon2id (64 MiB, t=3) + XChaCha20-Poly1305 and may take several seconds.</p>
+    <div class="field"><label for="nk-user">Username</label><input class="input mono-in" id="nk-user" autocomplete="username" value="${esc(hint)}"/></div>
+    <div class="field"><label for="nk-pw">Export passphrase (min 12 characters)</label><input class="input mono-in" type="password" id="nk-pw" autocomplete="new-password"/></div>
+    <div class="field"><label for="nk-pw2">Confirm passphrase</label><input class="input mono-in" type="password" id="nk-pw2" autocomplete="new-password"/></div>
+    <div class="fmsg info hidden" id="nk-msg" role="alert"></div>
+    <div class="btnrow"><button class="btn ghost" id="nk-cancel">Cancel</button><button class="btn pri" id="nk-ok">${IC.dl} Encrypt & download</button></div>`, { dismissible: false });
+  $('#nk-cancel', m).onclick = closeModal;
+  $('#nk-ok', m).onclick = async () => {
+    const username = ($('#nk-user', m).value || '').trim().toLowerCase();
+    const pw = $('#nk-pw', m).value, pw2 = $('#nk-pw2', m).value;
+    const msg = $('#nk-msg', m);
+    const fail = txt => { msg.className = 'fmsg err'; msg.innerHTML = IC.crit + `<span>${esc(txt)}</span>`; msg.classList.remove('hidden'); };
+    if (!/^[a-z0-9_]{3,32}$/.test(username)) return fail('Enter the account username for the key stored on this device.');
+    if (!pw || pw.length < 12) return fail('Export passphrase must be at least 12 characters.');
+    if (pw !== pw2) return fail('Passphrase confirmation does not match.');
+    let stored = null;
+    try { stored = JSON.parse(localStorage.getItem('nyx.e2ee.ecdh.v2.' + username) || 'null'); } catch (e) {}
+    if (!stored || !stored.privateKey || !stored.publicKey) {
+      return fail('No E2EE key for @' + username + ' exists in this browser. Open the messenger on this device first (it creates the key), then export. The .nyxid file alone cannot restore message history.');
+    }
+    const priv = stored.privateKey, pub = stored.publicKey;
+    if (priv.kty !== 'EC' || priv.crv !== 'P-256' || !priv.d || !priv.x || !priv.y ||
+        pub.kty !== 'EC' || pub.crv !== 'P-256' || pub.x !== priv.x || pub.y !== priv.y) {
+      return fail('The stored E2EE key is malformed or its public/private halves do not match; export aborted.');
+    }
+    const btn = $('#nk-ok', m);
+    setBtnLoading(btn, true, 'Encrypting (Argon2id)… 0%');
+    try {
+      const bundle = {
+        format: 'nyxkey1',
+        username,
+        relay_hint: location.origin + location.pathname.replace(/\/[^/]*$/, ''),
+        created_at_ms: Date.now(),
+        private_jwk: priv,
+        public_jwk: pub,
+      };
+      const bytes = await NyxKeyExport.sealBundle(bundle, pw, frac => {
+        setBtnLoading(btn, true, 'Encrypting (Argon2id)… ' + Math.round(frac * 100) + '%');
+      });
+      downloadBlob(bytes, username + '.nyxkey', 'application/json');
+      setBtnLoading(btn, false);
+      closeModal();
+      toast('E2EE key exported · ' + username + '.nyxkey', 'ok');
+    } catch (e) {
+      setBtnLoading(btn, false);
+      fail('Export failed: ' + String((e && e.message) || e));
+    }
+  };
+}
 
 /* ============================= PASSWORD POLICY ============================= */
 const COMMON_PW = new Set(('123456 password 123456789 12345678 qwerty 1234567 12345 1234567890 abc123 password1 iloveyou admin welcome monkey master dragon login letmein passw0rd 123123 sunshine princess qwerty123 starwars shadow superman batman pokemon freepass football baseball basketball hockey soccer trustno1 hello charlie donald password123 qwertyuiop zxcvbnm asdfghjkl asdfgh 1q2w3e4r 1qaz2wsx q1w2e3r4t5 abcdefg abcdef abc1234 123qwe zaq1zaq1 111111 000000 121212 666666 696969 7777777 123321 123123123 123456a qwerty1 pass123 test123 user guest root toor changeme secret secret1 password! pa$$word hunter hunter2 rangerbuster peeper summer winter autumn spring google facebook youtube twitter instagram nyx nyxnetwork nyx123 moonlight darkside').split(/\s+/));
@@ -1051,7 +1526,9 @@ function genRecoveryCodes(n = 10) {
 /* ============================= DEMO API ADAPTER =============================
    Mirrors the production contract documented in the header comment.
    Swap `demoApi` for real `fetch` calls when the backend exists.
-   Stores ONLY Argon2id verifiers and SHA-256 token/code hashes. Never plaintext.
+   Demo DB stores PBKDF2 markers and SHA-256 token/code hashes (and, in
+   this demo build, TOTP secrets) in browser storage. Never use it as a
+   production credential store.
    Known demo limitation: shares the browser with the client (see header).
 ============================================================================ */
 const DB_KEY = 'nyx.demo.db.v1';
@@ -1174,7 +1651,7 @@ const demoApi = {
     }
   },
 
-  // POST /api/v1/auth/login — generic 401 semantics, Argon2id verification
+  // POST /api/v1/auth/login — generic 401 semantics, server-side password verification
   async login(username, password) {
     const u = String(username || '').trim().toLowerCase();
     try {
@@ -1726,22 +2203,24 @@ function vWelcome() {
     html: `
       <div class="eyebrow"><span class="dot"></span>NYX Identity</div>
       <h1 class="vtitle">Your identity.<br/>Your keys. <em>Your network.</em></h1>
-      <p class="vdesc">Create a new encrypted identity or securely access your existing NYX account. Your identity file is encrypted on this device — your password never leaves it in plaintext.</p>
+      <p class="vdesc">Create a new encrypted identity or securely access your existing NYX account. Your identity file is encrypted on this device (PBKDF2-HMAC-SHA256 + AES-256-GCM). Your password is sent to the relay over TLS at sign-in for verification; message encryption keys never leave this device unless you export them.</p>
       <div style="display:flex;flex-direction:column;gap:10px">
         <button class="btn pri big" id="w-create">${IC.key}<span>Create an Identity</span></button>
         <button class="btn big" id="w-signin">${IC.lock}<span>Sign In</span></button>
       </div>
       <div class="vsep"><span>or</span></div>
       <button class="btn ghost big" id="w-import">${IC.file}<span>Import existing .nyxid file</span></button>
+      <button class="btn ghost big" id="w-exportkey">${IC.key}<span>Export E2EE key (.nyxkey) for native client</span></button>
       <div class="subtle-link">Having trouble accessing your account? <button class="linkbtn" id="w-recover">Recover access</button></div>
       <div style="margin-top:30px" class="mono" id="w-status"></div>`,
     bind(root) {
       $('#w-create', root).onclick = () => { state.regStep = 1; state.draft = null; go('register'); };
       $('#w-signin', root).onclick = () => go('login');
       $('#w-import', root).onclick = () => go('import');
+      $('#w-exportkey', root).onclick = () => exportNyxKeyModal();
       $('#w-recover', root).onclick = () => go('recover');
       $('#w-status', root).innerHTML = CryptoSvc.ready
-        ? `<span style="color:var(--ok)">●</span> <span style="color:var(--text-3);font-size:10px;letter-spacing:.18em">IDENTITY SYSTEM · READY · AES-GCM/AEAD + ARGON2ID AVAILABLE</span>`
+        ? `<span style="color:var(--ok)">●</span> <span style="color:var(--text-3);font-size:10px;letter-spacing:.18em">IDENTITY SYSTEM · READY · WEBCRYPTO PBKDF2 + AES-256-GCM · E2EE ECDH P-256</span>`
         : `<span style="color:var(--crit)">●</span> <span style="color:var(--text-3);font-size:10px;letter-spacing:.18em">IDENTITY SYSTEM · ${esc(CryptoSvc.error || 'UNAVAILABLE')}</span>`;
     }
   };
@@ -1867,8 +2346,8 @@ function regStep2() {
   return {
     html: `
       <h1 class="vtitle">Set your primary password</h1>
-      <p class="vdesc">This password encrypts your identity file with Argon2id and authenticates you to the network. It cannot be recovered by anyone — including NYX. Minimum 15 characters; passphrases are encouraged.</p>
-      ${passwordFieldHtml({ id: 'reg-pw', label: 'Primary password *', autocomplete: 'new-password', hint: 'Never transmitted in plaintext. Not stored in browser storage or analytics.' })}
+      <p class="vdesc">This password encrypts your identity file (PBKDF2-HMAC-SHA256, 200,000 iterations + AES-256-GCM) and authenticates you to the relay. The file cannot be decrypted by anyone without it — including NYX. Minimum 15 characters; passphrases are encouraged.</p>
+      ${passwordFieldHtml({ id: 'reg-pw', label: 'Primary password *', autocomplete: 'new-password', hint: 'Sent to the relay over TLS at register/sign-in for verification; not stored in browser storage or analytics.' })}
       <div class="meter" id="pw-meter" aria-hidden="true">
         <div class="meter-segs">${[0, 1, 2, 3, 4].map(i => `<div class="mseg" data-i="${i}"></div>`).join('')}</div>
         <div class="meter-lbl"><span id="pw-label" style="color:var(--text-3)">Awaiting input</span><span class="sc" id="pw-entropy"></span></div>
@@ -2070,7 +2549,7 @@ function regStep4() {
           <span class="radio"></span>
           <span class="choice-body">
             <span class="ct">Additional unlock phrase <span class="badge note">Not MFA</span></span>
-            <span class="cd">A separate secret requested at sign-in. Still a knowledge factor — protects against shoulder-surfing of the primary password only. Stored as an independent Argon2id-derived hash; never concatenated with your password.</span>
+            <span class="cd">A separate secret requested at sign-in. Still a knowledge factor — protects against shoulder-surfing of the primary password only. Stored as an independent PBKDF2-derived hash in this build; never concatenated with your password.</span>
             <span class="choice-extra">
               <div class="field" style="margin-bottom:10px">
                 <label class="flabel" for="sec-phrase">Secondary secret</label>
@@ -2181,7 +2660,7 @@ function regStep5() {
     wide: true,
     html: `
       <h1 class="vtitle">Generate your identity file</h1>
-      <p class="vdesc">Your <span class="mono" style="color:var(--accent)">.nyxid</span> file is an encrypted container (Argon2id key derivation · XChaCha20-Poly1305 authenticated encryption · header authenticated as AAD). It holds identity metadata — never your plaintext password, session tokens, or server secrets.</p>
+      <p class="vdesc">Your <span class="mono" style="color:var(--accent)">.nyxid</span> file is an encrypted container (PBKDF2-HMAC-SHA256 key derivation, 200,000 iterations · AES-256-GCM authenticated encryption · header authenticated as AAD). It holds identity metadata only — not your E2EE message key (export that separately as a .nyxkey file), plaintext password, or session tokens.</p>
       <div class="panel">
         <div class="panel-t">Summary</div>
         <div class="kv">
@@ -2189,7 +2668,7 @@ function regStep5() {
           <div class="kvr"><span class="k">Display name</span><span class="v ${d.displayName ? '' : 'dim'}">${esc(d.displayName || '—')}</span></div>
           <div class="kvr"><span class="k">Email</span><span class="v ${d.email ? '' : 'dim'}">${d.email ? esc(maskEmail(d.email)) + (d.emailVerified ? ' ✓' : ' (unverified)') : 'not associated'}</span></div>
           <div class="kvr"><span class="k">Second factor</span><span class="v">${d.secType === 'totp' ? 'TOTP (verified)' : d.secType === 'passkey' ? 'Passkey (WebAuthn)' : d.secType === 'secondary' ? 'Additional unlock phrase' : 'None — password only'}</span></div>
-          <div class="kvr"><span class="k">Container</span><span class="v">NYXID v1 · argon2id · xchacha20poly1305</span></div>
+          <div class="kvr"><span class="k">Container</span><span class="v">NYXID v1 · PBKDF2-HMAC-SHA256 (200k) · AES-256-GCM</span></div>
         </div>
       </div>
       <div id="gen-stage">
@@ -2201,8 +2680,8 @@ function regStep5() {
         const stage = $('#gen-stage', root);
         const btn = $('#r5-gen', root);
         try {
-          setBtnLoading(btn, true, 'Deriving encryption key (Argon2id)…');
-          announce('Deriving encryption key with Argon2id');
+          setBtnLoading(btn, true, 'Deriving encryption key (PBKDF2)…');
+          announce('Deriving encryption key with PBKDF2');
           await sleep(60);
           const kid = CryptoSvc.randomHex(16);
           const payload = {
@@ -2525,7 +3004,7 @@ function vUnlock() {
         <span class="fic">${IC.file}</span>
         <div style="flex:1;min-width:0">
           <div class="fn">${esc(f.name)}</div>
-          <div class="fm"><span>${fmtBytes(f.size)}</span><span>NYXID v${f.header.version}</span><span>argon2id · t=${f.header.ops} · m=${(f.header.memKiB / 1024) | 0}MiB</span><span style="color:var(--ok)">container valid</span></div>
+          <div class="fm"><span>${fmtBytes(f.size)}</span><span>NYXID v${f.header.version}</span><span>PBKDF2-HMAC-SHA256 · ${Math.max(100000, Math.min(600000, f.header.ops * 100000)).toLocaleString()} iterations · AES-256-GCM</span><span style="color:var(--ok)">container valid</span></div>
         </div>
         <button class="iconbtn fx" id="u-clear" aria-label="Remove file">${IC.x}</button>
       </div>
@@ -2546,7 +3025,7 @@ function vUnlock() {
         const errSlot = $('#u-err', root);
         if (!pw) { errSlot.innerHTML = alertHtml('warn', 'Password required', 'Enter the unlock password for this identity file.'); return; }
         errSlot.innerHTML = '';
-        setBtnLoading(submit, true, 'Deriving key (Argon2id)…');
+        setBtnLoading(submit, true, 'Deriving key (PBKDF2)…');
         announce('Deriving decryption key');
         try {
           await sleep(50);
@@ -2957,6 +3436,15 @@ function vAccount() {
         <div class="btnrow" style="margin-top:14px">
           <button class="btn" id="a-newbackup">${IC.dl}<span>Download fresh encrypted backup</span></button>
         </div>
+        <div class="hint" style="margin-top:10px">The .nyxid backup contains identity metadata only (PBKDF2-HMAC-SHA256 + AES-256-GCM) — not your E2EE message key.</div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-t">E2EE key export <span class="mono" style="color:var(--text-3)">.nyxkey</span></div>
+        <div class="hint">Passphrase-encrypted copy of this device's ECDH P-256 message key (Argon2id + XChaCha20-Poly1305) for import into the native NYX client. Without it, a new device generates a new key and old encrypted history becomes unreadable.</div>
+        <div class="btnrow" style="margin-top:14px">
+          <button class="btn" id="a-exportkey">${IC.dl}<span>Export E2EE key (.nyxkey)</span></button>
+        </div>
       </div>
 
       <div class="panel">
@@ -3011,6 +3499,7 @@ function vAccount() {
       };
       $('#a-chpw', root).onclick = () => changePasswordModal(user);
       $('#a-newbackup', root).onclick = () => newBackupModal(user);
+      $('#a-exportkey', root).onclick = () => exportNyxKeyModal(user.username);
       $('#a-recodes', root).onclick = async () => {
         const ok = await reauthModal(user, 'Regenerating recovery codes invalidates all existing codes.');
         if (!ok) return;
@@ -3172,7 +3661,7 @@ function newBackupModal(user, knownPw) {
       try { ok = await CryptoSvc.pwhashStrVerify(user.pwhash, pw); } catch (e) {}
       if (!ok) { msg.className = 'fmsg err'; msg.innerHTML = IC.crit + '<span>Incorrect password.</span>'; msg.classList.remove('hidden'); return; }
     }
-    setBtnLoading($('#nb-ok', m), true, 'Deriving key (Argon2id)…');
+    setBtnLoading($('#nb-ok', m), true, 'Deriving key (PBKDF2)…');
     try {
       const payload = {
         kid: user.kid, username: user.username, displayName: user.displayName || null,

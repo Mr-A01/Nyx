@@ -171,6 +171,7 @@ jobs:
           if-no-files-found: error
 
   android:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -200,22 +201,28 @@ jobs:
       - name: Init Android project
         working-directory: client
         run: npx tauri android init
-      - name: Generate ephemeral signing keystore (fresh every run)
+      - name: Restore fixed signing keystore from secrets
         working-directory: client
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          KS="$RUNNER_TEMP/nyx-ephemeral.jks"
-          PASS=$(openssl rand -base64 24)
-          echo "::add-mask::$PASS"
-          keytool -genkeypair -keystore "$KS" -alias nyx -keyalg RSA -keysize 2048 \
-            -validity 3650 -storepass "$PASS" -keypass "$PASS" \
-            -dname "CN=NYX Client, O=MHDLabs" >/dev/null
+          for v in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!v:-}" ]; then echo "missing required secret: $v" >&2; exit 1; fi
+          done
+          KS="$RUNNER_TEMP/nyx-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KS"
+          chmod 600 "$KS"
           cat > src-tauri/gen/android/keystore.properties <<EOF
-          password=$PASS
-          keyAlias=nyx
+          password=$ANDROID_KEYSTORE_PASSWORD
+          keyPassword=$ANDROID_KEY_PASSWORD
+          keyAlias=$ANDROID_KEY_ALIAS
           storeFile=$KS
           EOF
-          keytool -list -v -keystore "$KS" -storepass "$PASS" | grep -E "SHA256:" || true
+          keytool -list -v -keystore "$KS" -alias "$ANDROID_KEY_ALIAS" -storepass "$ANDROID_KEYSTORE_PASSWORD" | grep -E "SHA256:" || true
           python3 - <<'PY'
           import pathlib, re
           p = pathlib.Path('src-tauri/gen/android/app/build.gradle.kts')
@@ -236,7 +243,7 @@ jobs:
                           keystoreProperties.load(FileInputStream(keystorePropertiesFile))
                       }
                       keyAlias = keystoreProperties["keyAlias"] as String
-                      keyPassword = keystoreProperties["password"] as String
+                      keyPassword = keystoreProperties["keyPassword"] as String
                       storeFile = file(keystoreProperties["storeFile"] as String)
                       storePassword = keystoreProperties["password"] as String
                   }

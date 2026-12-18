@@ -53,8 +53,8 @@ jobs:
           NYX Client $version — Tauri 2 client for user-configured NYX relays (API v3).
 
           Windows installers are unsigned (SmartScreen may warn).
-          Android APKs/AAB are signed with a fresh ephemeral key for this
-          release: uninstall any previous build before installing.
+          Android APKs/AAB are signed with the project's fixed release key:
+          in-place updates work (uninstall the v0.1.0 ephemeral-signed build first).
           Linux portable and Windows portable need WebKitGTK/WebView2 runtimes
           as documented in docs/client/.
           EOF

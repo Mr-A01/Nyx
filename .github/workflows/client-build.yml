@@ -16,6 +16,8 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with: { node-version: 24, cache: npm, cache-dependency-path: client/package-lock.json }
       - name: Rust toolchain
@@ -58,6 +60,18 @@ jobs:
           Copy-Item client/packaging/windows/README-portable.txt portable/README.txt
           Compress-Archive portable/* dist-release/NYX-Portable-x64.zip
           Get-ChildItem dist-release
+      - name: Smoke - silent NSIS install and launch (runner has WebView2)
+        shell: pwsh
+        run: |
+          $proc = Start-Process dist-release/NYX-Setup-x64.exe -ArgumentList '/S' -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "NSIS silent install exit $($proc.ExitCode)" }
+          $exe = Get-ChildItem "$env:LOCALAPPDATA","$env:ProgramFiles","${env:ProgramFiles(x86)}" -Recurse -Filter nyx-client.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $exe) { throw "installed nyx-client.exe not found" }
+          $app = Start-Process $exe.FullName -PassThru
+          Start-Sleep -Seconds 12
+          if ($app.HasExited) { throw "app exited during startup, code $($app.ExitCode)" }
+          Stop-Process -Id $app.Id -Force
+          Write-Host "windows install+launch smoke OK: $($exe.FullName)"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nyx-windows
@@ -68,6 +82,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with: { node-version: 24, cache: npm, cache-dependency-path: client/package-lock.json }
       - name: Rust toolchain
@@ -108,6 +124,21 @@ jobs:
           # AppImage extraction smoke test
           (cd /tmp && "$GITHUB_WORKSPACE/dist-release/NYX-x86_64.AppImage" --appimage-extract >/dev/null && test -x squashfs-root/AppRun)
           ls -la dist-release
+      - name: Smoke - DEB install + AppImage/DEB launch under Xvfb
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y xvfb
+          sudo apt-get install -y ./dist-release/NYX-amd64.deb
+          test -x /usr/bin/nyx-client
+          smoke() {
+            xvfb-run -a "$@" & pid=$!
+            sleep 12
+            if ! kill -0 "$pid" 2>/dev/null; then wait "$pid"; echo "process exited early: $*" >&2; exit 1; fi
+            kill "$pid"; wait "$pid" 2>/dev/null; echo "launch smoke OK: $*"
+          }
+          smoke /usr/bin/nyx-client
+          (cd /tmp && rm -rf squashfs-root && "$GITHUB_WORKSPACE/dist-release/NYX-x86_64.AppImage" --appimage-extract >/dev/null)
+          smoke /tmp/squashfs-root/AppRun
       - name: Stage binary for Arch packaging
         run: |
           mkdir -p arch-input
@@ -158,9 +189,15 @@ jobs:
               cd /home/builder/build
               su builder -c "makepkg -f --noconfirm"
               pkg=$(ls nyx-client-*.pkg.tar.zst | head -1)
-              namcap "$pkg" || true
+              namcap "$pkg"
               pacman -U --noconfirm "$pkg"
               test -x /usr/bin/nyx-client
+              ldd /usr/bin/nyx-client | grep -q "not found" && { echo "missing shared libs" >&2; exit 1; }
+              pacman -S --noconfirm xorg-server-xvfb >/dev/null
+              xvfb-run -a /usr/bin/nyx-client & pid=$!
+              sleep 12
+              kill -0 "$pid" || { echo "arch build exited during startup" >&2; exit 1; }
+              kill "$pid"; echo "arch install+launch smoke OK"
               cp "$pkg" /out/nyx-client-x86_64.pkg.tar.zst
             '
           ls -la dist-release
@@ -175,6 +212,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with: { node-version: 24, cache: npm, cache-dependency-path: client/package-lock.json }
       - name: Rust toolchain + Android targets
@@ -186,7 +225,7 @@ jobs:
         run: |
           echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
           echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null; test "${PIPESTATUS[1]}" -eq 0
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.0.12077973"
           echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
@@ -222,7 +261,9 @@ jobs:
           keyAlias=$ANDROID_KEY_ALIAS
           storeFile=$KS
           EOF
-          keytool -list -v -keystore "$KS" -alias "$ANDROID_KEY_ALIAS" -storepass "$ANDROID_KEYSTORE_PASSWORD" | grep -E "SHA256:" || true
+          fp=$(keytool -list -v -keystore "$KS" -alias "$ANDROID_KEY_ALIAS" -storepass "$ANDROID_KEYSTORE_PASSWORD" | grep -E "SHA256:" | head -1 | sed 's/.*SHA256: *//')
+          echo "keystore cert SHA256: $fp"
+          test "$fp" = "8E:B0:52:14:CE:2C:61:46:5B:D8:8C:53:05:BE:12:1B:68:E8:24:78:71:A3:16:B7:B2:58:31:65:B0:C4:43:85" || { echo "FATAL: signing cert fingerprint mismatch (expected fixed release key)" >&2; exit 1; }
           python3 - <<'PY'
           import pathlib, re
           p = pathlib.Path('src-tauri/gen/android/app/build.gradle.kts')
@@ -287,15 +328,87 @@ jobs:
           cp "$(find client/src-tauri/gen/android -name '*x86_64*release*.apk' | head -1)" dist-release/NYX-x86_64.apk
           cp "$(find client/src-tauri/gen/android -name '*universal*release*.apk' | head -1)" dist-release/NYX-Universal.apk
           cp "$(find client/src-tauri/gen/android -name '*.aab' | head -1)" dist-release/NYX.aab
+          EXPECTED_FP="8E:B0:52:14:CE:2C:61:46:5B:D8:8C:53:05:BE:12:1B:68:E8:24:78:71:A3:16:B7:B2:58:31:65:B0:C4:43:85"
           for apk in dist-release/*.apk; do
-            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk" | head -5
+            certs=$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk")
+            echo "$certs" | head -5
+            fp=$(echo "$certs" | grep -i "SHA-256 digest:" | head -1 | sed 's/.*SHA-256 digest: *//' | tr 'a-f' 'A-F' | sed 's/../&:/g;s/:$//')
+            test "$fp" = "$EXPECTED_FP" || { echo "FATAL: $apk signed with unexpected key: $fp" >&2; exit 1; }
             "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$apk" | head -3
           done
           jarsigner -verify dist-release/NYX.aab
-          keytool -printcert -jarfile dist-release/NYX.aab | grep -E "SHA256:" || true
+          fp=$(keytool -printcert -jarfile dist-release/NYX.aab | grep -E "SHA256:" | head -1 | sed 's/.*SHA256: *//')
+          echo "AAB cert SHA256: $fp"
+          test "$fp" = "$EXPECTED_FP" || { echo "FATAL: AAB signed with unexpected key" >&2; exit 1; }
           ls -la dist-release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nyx-android
           path: dist-release/*
           if-no-files-found: error
+
+  android-emulator:
+    # Startup regression gate: a built APK that crashes on launch must
+    # fail CI (v0.1.0 shipped without any launch test). x86_64 APK on a
+    # KVM emulator; arm64/armv7 launch remains device-only (documented).
+    needs: android
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: nyx-android, path: dist-release }
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install emulator + system image
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
+            -n nyx-test -k "system-images;android-35;google_apis;x86_64" --force
+      - name: Boot emulator, install, launch, assert alive
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          emulator -avd nyx-test -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect &
+          adb wait-for-device
+          deadline=$((SECONDS + 300))
+          until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do
+            [ "$SECONDS" -lt "$deadline" ] || { echo "emulator boot timeout" >&2; exit 1; }
+            sleep 5
+          done
+          adb logcat -c
+          adb install -r dist-release/NYX-x86_64.apk
+          adb shell monkey -p org.mhdlabs.nyx -c android.intent.category.LAUNCHER 1
+          deadline=$((SECONDS + 60))
+          until adb shell pidof org.mhdlabs.nyx >/dev/null 2>&1; do
+            [ "$SECONDS" -lt "$deadline" ] || { echo "app process never appeared" >&2; exit 1; }
+            sleep 2
+          done
+          # Must still be alive after init settles, with no fatal crash.
+          sleep 10
+          adb shell pidof org.mhdlabs.nyx
+          adb logcat -d > logcat.txt
+          if grep -E "FATAL EXCEPTION|Process: org.mhdlabs.nyx.*has died|signal 11|signal 6" logcat.txt; then
+            echo "fatal crash detected in logcat" >&2; exit 1
+          fi
+          adb exec-out screencap -p > screenshot.png
+          test -s screenshot.png
+      - name: Collect diagnostics on failure
+        if: failure()
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          adb logcat -d > logcat.txt || true
+          adb exec-out screencap -p > screenshot.png || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: nyx-android-emulator-diagnostics
+          path: |
+            logcat.txt
+            screenshot.png
+          if-no-files-found: warn

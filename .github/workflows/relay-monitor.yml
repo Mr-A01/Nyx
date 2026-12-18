@@ -1,0 +1,46 @@
+name: Relay monitor
+
+# Periodic registry maintenance only — NOT the live load-balancing path.
+# Clients always perform live health checks when selecting a relay.
+# Schedule: daily at 03:17 UTC (GitHub Actions cron is always UTC).
+# Scheduled runs execute on the default branch.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write # only to commit registry/relays.json when it changed
+
+concurrency:
+  group: relay-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Monitor tests (fixture mode, no network)
+        run: node --test scripts/relay-monitor.test.mjs
+      - name: Health-check seed relays and update registry
+        run: node scripts/relay-monitor.mjs
+      - name: Validate registry JSON
+        run: |
+          node -e "JSON.parse(require('fs').readFileSync('registry/relays.json','utf8')); JSON.parse(require('fs').readFileSync('registry/schema.json','utf8')); console.log('registry JSON valid')"
+      - name: Commit registry if changed
+        run: |
+          if git diff --quiet -- registry/relays.json; then
+            echo "registry unchanged; no commit"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add registry/relays.json
+          git commit -m "chore(registry): relay health update $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          git push

@@ -9,10 +9,7 @@ on:
       - '.github/workflows/static.yml'
   workflow_dispatch:
 
-permissions:
-  contents: read
-  pages: write
-  id-token: write
+permissions: {}
 
 concurrency:
   group: "pages"
@@ -24,8 +21,14 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Assemble site
         run: |
           mkdir -p _site
@@ -39,8 +42,8 @@ jobs:
           test -f _site/documentation.html || cp docs/Whitpaper-and-Doucument/NYX-Doucument-01.html _site/documentation.html
           # Optional brand assets
           mkdir -p _site/assets
-          cp -r docs/site/assets/* _site/assets/ 2>/dev/null || true
-          cp docs/assets/*.svg _site/assets/ 2>/dev/null || true
+          cp -r docs/site/assets/. _site/assets/
+          cp docs/assets/nyx-logo.png _site/assets/
           # Convenience redirects / aliases
           cp _site/whitepaper.html _site/NYX-Whitpaper-01.html
           cp _site/documentation.html _site/NYX-Doucument-01.html

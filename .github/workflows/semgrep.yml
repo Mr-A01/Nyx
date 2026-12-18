@@ -13,9 +13,7 @@ on:
 
   workflow_dispatch:
 
-permissions:
-  contents: read
-  security-events: write
+permissions: {}
 
 concurrency:
   group: semgrep-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -26,6 +24,9 @@ jobs:
     name: PHP Security Scan
     runs-on: ubuntu-latest
 
+    permissions:
+      contents: read
+      security-events: write
     container:
       image: semgrep/semgrep:1.182.0
 

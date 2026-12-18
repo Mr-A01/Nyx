@@ -19,6 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup PHP
         uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
         with:
@@ -28,4 +30,4 @@ jobs:
         run: |
           set -e
           find app routes bootstrap -name '*.php' -print0 | xargs -0 -n1 php -l
-          test -f public/index.php && php -l public/index.php || true
+          if [ -f public/index.php ]; then php -l public/index.php; fi

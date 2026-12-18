@@ -14,7 +14,7 @@ use Nyx\Shared\Infrastructure\Storage\FileStore;
  */
 final class MeshEngineAdapter
 {
-    public function __construct(private string $legacyDir = '', private string $dataDir = '')
+    public function __construct(private string $dataDir = '')
     {
         if ($this->dataDir === '' && defined('DATA_DIR')) {
             $this->dataDir = DATA_DIR;

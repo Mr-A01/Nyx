@@ -22,6 +22,7 @@ jobs:
   build:
     needs: verify-version
     uses: ./.github/workflows/client-build.yml
+    secrets: inherit
   release:
     needs: build
     runs-on: ubuntu-24.04

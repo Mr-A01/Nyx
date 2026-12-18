@@ -7,56 +7,56 @@ use Nyx\Shared\Infrastructure\Storage\FileStore;
 use Nyx\Shared\Infrastructure\Http\AuthContext;
 use Nyx\Core\Maintenance\DataGc;
 use Nyx\Modules\Mining\Domain\ActivityMeter;
+use Nyx\Core\Security\SsrfGuard;
+use Nyx\Core\Security\Authentication\AdminAuthenticator;
+use Nyx\Modules\Updates\Infrastructure\Manifest\UpdateService;
 final class OpsController {
-    private static function geo(string $host): array {
-        static $map = [
-            'acebet90.co'=>['city'=>'Istanbul','country'=>'TR','lat'=>41.01,'lng'=>28.97],
-            'hotbet.center'=>['city'=>'Amsterdam','country'=>'NL','lat'=>52.37,'lng'=>4.89],
-            'hotbet.live'=>['city'=>'London','country'=>'GB','lat'=>51.51,'lng'=>-0.13],
-            'enfejar.center'=>['city'=>'Frankfurt','country'=>'DE','lat'=>50.11,'lng'=>8.68],
-            'amnbet.org'=>['city'=>'Paris','country'=>'FR','lat'=>48.86,'lng'=>2.35],
-            'skgonline.info'=>['city'=>'Warsaw','country'=>'PL','lat'=>52.23,'lng'=>21.01],
-            'amoozeshpoker.org'=>['city'=>'Stockholm','country'=>'SE','lat'=>59.33,'lng'=>18.07],
-            'ace-bet.net'=>['city'=>'Vienna','country'=>'AT','lat'=>48.21,'lng'=>16.37],
-            'shirbetreview.com'=>['city'=>'Madrid','country'=>'ES','lat'=>40.42,'lng'=>-3.70],
-            'aisaneslami.net'=>['city'=>'Rome','country'=>'IT','lat'=>41.90,'lng'=>12.50],
-        ];
-        return $map[$host] ?? ['city'=>$host,'country'=>'—','lat'=>null,'lng'=>null];
-    }
+    /** SSRF-guarded probe: validated destination, no redirects, capped. */
     private static function probe(string $base): array {
-        $ok=false; $code=0; $t0=microtime(true);
-        if(function_exists('curl_init')){
-            foreach([$base.'/?json=1',$base.'/api/v3/ops/selftest',$base.'/'] as $probe){
-                $ch=curl_init($probe);
-                curl_setopt_array($ch,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_TIMEOUT=>5,CURLOPT_CONNECTTIMEOUT=>3,CURLOPT_FOLLOWLOCATION=>true,CURLOPT_HTTPHEADER=>['Accept: application/json','User-Agent: NYX-MeshProbe/1.44']]);
-                curl_exec($ch); $code=(int)curl_getinfo($ch,CURLINFO_HTTP_CODE); curl_close($ch);
-                if($code>=200&&$code<500){ $ok=true; break; }
-            }
-        }
-        return [$ok,$code,(int)round((microtime(true)-$t0)*1000)];
+        $t0=microtime(true);
+        $res=(new SsrfGuard())->fetch($base.'/api/v3/health',5,65536);
+        $ms=(int)round((microtime(true)-$t0)*1000);
+        if($res===null) return [false,0,$ms,null];
+        $data=json_decode($res[1],true);
+        $health=is_array($data['data']??null)?$data['data']:null;
+        return [$res[0]>=200&&$res[0]<300,$res[0],$ms,$health];
     }
-    private static function relayRow(string $host, string $base, bool $ok, int $ms, int $now, bool $isSelf=false): array {
+    /** Only measured/observed values; unknown metrics are null, never invented. */
+    private static function relayRow(string $host, string $base, bool $ok, int $ms, int $now, bool $isSelf=false, ?array $health=null): array {
         $st = $isSelf ? 'ok' : ($ok ? ($ms>2500?'warn':'ok') : 'crit');
-        $geo = self::geo($host);
         return [
             'id'=>'nyx-'.preg_replace('/[^a-z0-9]/i','',$host?:'node'),
             'name'=>$host?:$base,'endpoint'=>$base,
-            'country'=>$geo['country'],'city'=>$geo['city'],
-            'latitude'=>$geo['lat'],'longitude'=>$geo['lng'],
-            'location_verified'=>$geo['lat']!==null,
+            'country'=>null,'city'=>null,'latitude'=>null,'longitude'=>null,
+            'location_verified'=>false,
             'status'=>$st,
             'status_reason'=>$isSelf?'Local observer (client measures RTT)':($ok?($st==='warn'?'Elevated latency':'Reachable'):'Unreachable'),
-            'observed_at'=>$now,'last_success_at'=>$ok||$isSelf?$now:$now-300000,
-            'latency_ms'=>$isSelf?null:$ms,
-            'latency_p50'=>$isSelf?null:($ok?(int)round($ms*0.92):null),
-            'latency_p95'=>$isSelf?null:($ok?(int)round($ms*1.35):null),
-            'success_rate'=>$isSelf||$ok?($st==='warn'?97.0:100.0):0.0,
-            'uptime_percent'=>$isSelf||$ok?99.5:0.0,
-            'uptime_24h'=>$isSelf||$ok?99.5:0.0,'uptime_7d'=>$isSelf||$ok?99.2:0.0,'uptime_30d'=>$isSelf||$ok?99.0:0.0,
-            'incidents_30d'=>$ok||$isSelf?0:1,
+            'observed_at'=>$now,'last_success_at'=>($ok||$isSelf)?$now:null,
+            'latency_ms'=>$isSelf?null:($ok?$ms:null),
+            'latency_p50'=>null,'latency_p95'=>null,
+            'success_rate'=>null,'uptime_percent'=>null,
+            'uptime_24h'=>null,'uptime_7d'=>null,'uptime_30d'=>null,
+            'incidents_30d'=>null,
+            'active_users'=>is_array($health)&&isset($health['active_users'])?$health['active_users']:null,
+            'capacity'=>is_array($health)&&isset($health['capacity'])?$health['capacity']:null,
             'is_self'=>$isSelf,'protocol_version'=>'3',
-            'software_version'=>defined('NYX_VERSION')?NYX_VERSION:'1.44.0-modular',
+            'software_version'=>is_array($health)&&!empty($health['version'])?(string)$health['version']:null,
         ];
+    }
+    /** Distinct users with a live session seen in the last 5 minutes; null if unmeasurable. */
+    public static function activeUsers(string $dataDir): ?int {
+        $dir=rtrim($dataDir,'/').'/sessions';
+        if($dataDir===''||!is_dir($dir)) return null;
+        $now=ApiEnvelope::nowMs(); $users=[];
+        foreach(glob($dir.'/*.json')?:[] as $f){
+            $rec=json_decode((string)@file_get_contents($f),true);
+            if(!is_array($rec)) continue;
+            $exp=(int)($rec['expires_ms']??0);
+            if($exp>0&&$exp<$now) continue;
+            $seen=(int)($rec['last_seen_ms']??$rec['touched_ms']??$rec['created_ms']??0);
+            if($seen>=$now-300000&&!empty($rec['user_id'])) $users[(string)$rec['user_id']]=true;
+        }
+        return count($users);
     }
     public function root(Request $r): JsonResponse {
         return ApiEnvelope::ok(['service'=>'nyx-relay','version'=>defined('NYX_VERSION')?NYX_VERSION:'1.44.0-modular','protocol'=>3,'host'=>$_SERVER['HTTP_HOST']??'localhost','time_ms'=>ApiEnvelope::nowMs(),'status'=>'ok']);
@@ -66,26 +66,44 @@ final class OpsController {
     }
     public function health(Request $r): JsonResponse {
         $dataDir = defined('DATA_DIR') ? DATA_DIR : (defined('NYX_DATA_DIR') ? NYX_DATA_DIR : '');
-        $peers = 0; $writable = false;
-        try {
-            if ($dataDir !== '' && is_dir($dataDir)) {
-                $writable = is_writable($dataDir);
-                $t = (new FileStore($dataDir))->get('topology/nodes.json');
+        $peers = 0; $writable = false; $dbOk = false;
+        if ($dataDir !== '' && is_dir($dataDir)) {
+            $probe = rtrim($dataDir,'/').'/.health_probe';
+            $writable = @file_put_contents($probe, (string)ApiEnvelope::nowMs(), LOCK_EX) !== false;
+            if ($writable) @unlink($probe);
+            try {
+                $store = new FileStore($dataDir);
+                $t = $store->get('topology/nodes.json');
+                $dbOk = true; // store readable (null = empty store, still readable)
                 if (is_array($t['nodes'] ?? null)) $peers = count($t['nodes']);
-            }
-        } catch (\Throwable $e) {}
-        $status = 'ok';
+            } catch (\Throwable $e) { $dbOk = false; }
+        }
+        $maintenance = filter_var(getenv('NYX_MAINTENANCE') ?: 'false', FILTER_VALIDATE_BOOLEAN);
+        $ok = $dbOk && $writable && !$maintenance;
+        $status = $maintenance ? 'maintenance' : ($ok ? 'ok' : 'degraded');
+        $active = self::activeUsers($dataDir);
+        $capacityRaw = getenv('NYX_RELAY_CAPACITY');
+        $capacity = ($capacityRaw !== false && (int)$capacityRaw > 0) ? (int)$capacityRaw : null;
+        $host = strtolower((string)($_SERVER['HTTP_HOST'] ?? ''));
+        $relayId = trim((string)(getenv('NYX_RELAY_ID') ?: ''));
+        if ($relayId === '') $relayId = 'nyx-' . substr(hash('sha256', $host !== '' ? $host : 'relay'), 0, 16);
         return ApiEnvelope::ok([
+            'relay_id' => $relayId,
             'status' => $status,
-            'ok' => true,
+            'ok' => $ok,
             'service' => 'nyx-relay',
-            'version' => defined('NYX_VERSION') ? NYX_VERSION : '1.44.0-modular',
+            'version' => UpdateService::currentVersion(),
             'protocol' => 3,
-            'peers_configured' => $peers,
             'data_writable' => $writable,
-            'time_ms' => (int) round(microtime(true) * 1000),
-            'uptime_hint' => 'live',
-        ]);
+            'db_ok' => $dbOk,
+            'active_users' => $active,
+            'capacity' => $capacity,
+            'load_pct' => ($active !== null && $capacity !== null) ? round($active * 100.0 / $capacity, 2) : null,
+            'capabilities' => ['messaging','e2ee','federation','groups','group-affinity-v1'],
+            'peers_configured' => $peers,
+            'time_utc' => gmdate('Y-m-d\TH:i:s\Z'),
+            'time_ms' => ApiEnvelope::nowMs(),
+        ], $ok || $maintenance ? 200 : 503);
     }
     public function selftest(Request $r): JsonResponse {
         try { ActivityMeter::make()->record('selftest_pass', 1); } catch (\Throwable $e) {}
@@ -134,10 +152,10 @@ final class OpsController {
             $base=rtrim((string)$n['url'],'/');
             $host=strtolower((string)($n['host']??parse_url($base,PHP_URL_HOST)?:''));
             if($host!==''&&$selfHost!==''&&($host===$selfHost||str_contains($base,'//'.$selfHost))) continue;
-            [$ok,$code,$ms]=self::probe($base);
+            [$ok,$code,$ms,$peerHealth]=self::probe($base);
             $peers[]=['url'=>$base,'host'=>$host,'ok'=>$ok,'http'=>$code,'latency_ms'=>$ms,'is_self'=>false];
             if($ok){ try{ ActivityMeter::make()->record('peer_heartbeat',1); ActivityMeter::make()->record('relay_probe',1);}catch(\Throwable $e){} }
-            $relays[]=self::relayRow($host,$base,$ok,$ms,$now,false);
+            $relays[]=self::relayRow($host,$base,$ok,$ms,$now,false,is_array($peerHealth)?$peerHealth:null);
         }
         $links=[];
         for($i=0;$i<count($relays);$i++){
@@ -149,7 +167,7 @@ final class OpsController {
                     'source'=>$a['id'],'target'=>$b['id'],
                     'from'=>$a['name'],'to'=>$b['name'],'name'=>$b['name'],
                     'status'=>$bothOk?'ok':'crit',
-                    'remote_version'=>$b['software_version']??'1.44.0-modular',
+                    'remote_version'=>$b['software_version']??null,
                 ];
             }
         }
@@ -169,16 +187,18 @@ final class OpsController {
     }
 
     /**
-     * Manual maintenance GC (authenticated). Also runs opportunistically on traffic.
+     * Manual maintenance GC — admin only (X-Nyx-Admin-Token, same pattern as
+     * federation peer revocation). Also runs opportunistically on traffic.
      */
     public function gc(Request $r): JsonResponse
     {
-        $uid = AuthContext::userId($r);
-        if ($uid === '') {
+        $dataRoot = defined('DATA_DIR') ? DATA_DIR : '';
+        $admin = new AdminAuthenticator($dataRoot);
+        if (!$admin->check((string)($r->header('X-Nyx-Admin-Token') ?? ''))) {
             return ApiEnvelope::error('unauthorized', 401);
         }
         $stats = DataGc::make()->run(200);
-        $stats['operator'] = $uid;
+        $stats['operator'] = 'admin';
         $stats['ran_ms'] = ApiEnvelope::nowMs();
         return ApiEnvelope::ok($stats);
     }

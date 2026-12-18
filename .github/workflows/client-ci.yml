@@ -37,7 +37,7 @@ jobs:
           node scripts/check-versions.mjs
       - name: Generate icons from SVG master
         run: |
-          rsvg-convert -w 1024 -h 1024 docs/assets/nyx-logo.svg -o /tmp/nyx-icon.png
+          cp docs/assets/nyx-logo.png /tmp/nyx-icon.png
           cd client && npx tauri icon /tmp/nyx-icon.png
       - name: Rust fmt, clippy, core tests
         run: |

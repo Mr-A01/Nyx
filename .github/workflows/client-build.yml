@@ -85,7 +85,7 @@ jobs:
         run: |
           npm ci
           npm run stage
-          rsvg-convert -w 1024 -h 1024 ../docs/assets/nyx-logo.svg -o /tmp/nyx-icon.png
+          cp ../docs/assets/nyx-logo.png /tmp/nyx-icon.png
           npx tauri icon /tmp/nyx-icon.png
       - name: Build AppImage + DEB
         working-directory: client
@@ -196,7 +196,7 @@ jobs:
           npm ci
           npm run stage
           sudo apt-get update && sudo apt-get install -y librsvg2-bin
-          rsvg-convert -w 1024 -h 1024 ../docs/assets/nyx-logo.svg -o /tmp/nyx-icon.png
+          cp ../docs/assets/nyx-logo.png /tmp/nyx-icon.png
           npx tauri icon /tmp/nyx-icon.png
       - name: Init Android project
         working-directory: client

@@ -171,8 +171,10 @@ file_put_contents($runner, '<?php define("DATA_DIR", ' . var_export($tmp, true) 
     . ' $r = new Nyx\Core\Http\Request("GET", "/api/v3/attachments/download", ["id" => "att1"], [],'
     . ' ["Authorization" => "Bearer " . ' . var_export($tokens['member'], true) . '], []);'
     . ' (new Nyx\Modules\Attachments\Presentation\Http\Controllers\AttachmentController())->download($r);');
-// Array-command proc_open: no shell involved.
-$proc = proc_open(
+// Array-command proc_open: fixed argv [PHP_BINARY, generated runner],
+// no shell, no user input; subprocess needed because download() exits.
+// nosemgrep: php.lang.security.exec-use.exec-use
+$proc = proc_open( // nosemgrep: php.lang.security.exec-use.exec-use
     [PHP_BINARY, $runner],
     [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
     $pipes

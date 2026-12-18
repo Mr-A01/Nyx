@@ -218,6 +218,15 @@ test("identity staging routes nyxFetch through bridge, kills demo fallback", () 
   assert.ok(!html.includes("totpSecret: totpSecret"));
 });
 
+test("staging is CRLF-tolerant (Windows checkout)", () => {
+  const lf = stageHtml("client.html", clientFixture()).html;
+  const crlf = stageHtml("client.html", clientFixture().replace(/\n/g, "\r\n")).html;
+  assert.equal(crlf, lf);
+  const lfId = stageHtml("identity.html", identityFixture()).html;
+  const crlfId = stageHtml("identity.html", identityFixture().replace(/\n/g, "\r\n")).html;
+  assert.equal(crlfId, lfId);
+});
+
 test("staging fails loudly on anchor drift", () => {
   assert.throws(
     () => stageHtml("client.html", "<html><head></head><body></body></html>"),

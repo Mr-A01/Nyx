@@ -935,6 +935,7 @@ fn spawn_opener(_url: &str) -> Result<(), String> {
     Err("opening external links is not supported on this platform yet".into())
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState {

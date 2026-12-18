@@ -214,6 +214,9 @@ const forbidden = {
 };
 
 export function stageHtml(htmlName, html) {
+  // Windows checkouts may deliver CRLF; anchors are written for LF.
+  // Normalise first so staging is identical on every platform.
+  html = html.replace(/\r\n?/g, "\n");
   const transforms = htmlName === "client.html" ? clientTransforms : identityTransforms;
   const report = [];
   for (const [name, re, replacement, expected] of transforms) {

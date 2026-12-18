@@ -216,6 +216,42 @@ jobs:
           storeFile=$KS
           EOF
           keytool -list -v -keystore "$KS" -storepass "$PASS" | grep -E "SHA256:" || true
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path('src-tauri/gen/android/app/build.gradle.kts')
+          s = p.read_text()
+          if 'signingConfigs' in s:
+              assert 'signingConfigs.getByName("release")' in s
+              print('signing already wired')
+          else:
+              for imp in ('import java.io.FileInputStream',
+                          'import java.util.Properties'):
+                  if imp not in s:
+                      s = imp + '\n' + s
+              block = '''    signingConfigs {
+                  create("release") {
+                      val keystorePropertiesFile = rootProject.file("keystore.properties")
+                      val keystoreProperties = Properties()
+                      if (keystorePropertiesFile.exists()) {
+                          keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+                      }
+                      keyAlias = keystoreProperties["keyAlias"] as String
+                      keyPassword = keystoreProperties["password"] as String
+                      storeFile = file(keystoreProperties["storeFile"] as String)
+                      storePassword = keystoreProperties["password"] as String
+                  }
+              }
+          '''
+              s, n = re.subn(r'(?m)^(\s*)buildTypes \{',
+                             block + r'\1buildTypes {', s, count=1)
+              assert n == 1, 'buildTypes block not found'
+              s, n = re.subn(r'(getByName\("release"\) \{\n)',
+                             r'\1            signingConfig = signingConfigs.getByName("release")\n',
+                             s, count=1)
+              assert n == 1, 'release buildType not found'
+              p.write_text(s)
+              print('signing wired into app/build.gradle.kts')
+          PY
       - name: Build split APKs, universal APK and AAB
         working-directory: client
         run: |
@@ -248,6 +284,8 @@ jobs:
             "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk" | head -5
             "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$apk" | head -3
           done
+          jarsigner -verify dist-release/NYX.aab
+          keytool -printcert -jarfile dist-release/NYX.aab | grep -E "SHA256:" || true
           ls -la dist-release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

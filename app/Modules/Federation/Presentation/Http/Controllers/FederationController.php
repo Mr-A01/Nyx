@@ -9,6 +9,9 @@ use Nyx\Shared\Infrastructure\Http\ApiEnvelope;
 use Nyx\Shared\Infrastructure\IdGenerator\UlidLikeId;
 use Nyx\Shared\Infrastructure\Storage\FileStore;
 use Nyx\Core\Security\Authentication\PeerAuthenticator;
+use Nyx\Core\Security\Authentication\AdminAuthenticator;
+use Nyx\Core\Security\SsrfGuard;
+use Nyx\Modules\Federation\Infrastructure\Mesh\MeshEngineAdapter;
 use Nyx\Modules\Mining\Domain\ActivityMeter;
 
 final class FederationController
@@ -18,115 +21,164 @@ final class FederationController
         return new FileStore(defined('DATA_DIR') ? DATA_DIR : '');
     }
 
-    public function peers(Request $r): JsonResponse
+    /** @return list<array<string,mixed>> */
+    private function nodes(): array
     {
         $topo = $this->store()->get('topology/nodes.json') ?? ['nodes' => []];
-        return ApiEnvelope::ok(['nodes' => $topo['nodes'] ?? [], 'count' => count($topo['nodes'] ?? [])]);
+        $nodes = is_array($topo['nodes'] ?? null) ? $topo['nodes'] : [];
+        return array_values(array_filter($nodes, 'is_array'));
+    }
+
+    public function peers(Request $r): JsonResponse
+    {
+        $nodes = $this->nodes();
+        return ApiEnvelope::ok(['nodes' => $nodes, 'count' => count($nodes)]);
     }
 
     public function topology(Request $r): JsonResponse
     {
-        $topo = $this->store()->get('topology/nodes.json') ?? ['nodes' => []];
-        return ApiEnvelope::ok($topo);
+        $nodes = $this->nodes();
+        return ApiEnvelope::ok([
+            'nodes' => $nodes,
+            'count' => count($nodes),
+            'trusted_count' => count(array_filter($nodes, static fn ($n) => !empty($n['trusted']))),
+            'source' => 'registered-peers',
+        ]);
     }
 
-    /** Reject private/link-local/metadata targets (SSRF). */
-    private function isSafePeerUrl(string $url): bool
+    private function rateLimited(string $bucket, int $limit, int $windowSec): bool
     {
-        $parts = parse_url($url);
-        if (!is_array($parts)) {
-            return false;
+        $ip = (string)($_SERVER['REMOTE_ADDR'] ?? 'unknown');
+        $key = 'federation/ratelimit/' . hash('sha256', $bucket . '|' . $ip) . '.json';
+        $s = $this->store();
+        $now = ApiEnvelope::nowMs();
+        $rec = $s->get($key) ?? ['hits' => []];
+        $hits = array_values(array_filter(
+            is_array($rec['hits'] ?? null) ? $rec['hits'] : [],
+            static fn ($t) => is_int($t) && $t > $now - $windowSec * 1000
+        ));
+        if (count($hits) >= $limit) {
+            return true;
         }
-        $scheme = strtolower((string)($parts['scheme'] ?? ''));
-        if (!in_array($scheme, ['http', 'https'], true)) {
-            return false;
-        }
-        $host = strtolower((string)($parts['host'] ?? ''));
-        if ($host === '' || $host === 'localhost' || str_ends_with($host, '.local') || str_ends_with($host, '.internal')) {
-            return false;
-        }
-        // Block literal IPs that are private / loopback / link-local / metadata
-        if (filter_var($host, FILTER_VALIDATE_IP)) {
-            if (!filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
-                return false;
-            }
-            if (str_starts_with($host, '169.254.') || $host === '0.0.0.0') {
-                return false;
-            }
-        }
-        // parse_url() only yields a port in 1..65535 (out-of-range ports make
-        // it return false, handled above); the defaults are 443/80.
-        $port = (int)($parts['port'] ?? ($scheme === 'https' ? 443 : 80));
-        // Disallow non-standard high-risk internal ports optionally — allow 80/443/8080/8443
-        if (!in_array($port, [80, 443, 8080, 8443], true) && $port < 1024) {
-            return false;
-        }
-        return true;
+        $hits[] = $now;
+        $s->put($key, ['hits' => $hits]);
+        return false;
     }
 
+    /**
+     * Peer registration, challenge-response:
+     *  1. POST {url, public_key} (ed25519, base64) -> {challenge, expires_ms}
+     *  2. POST {url, public_key, challenge, signature} where signature is
+     *     base64 ed25519 over "nyx-peer-register:<challenge>:<url>".
+     * Registered peers are untrusted until the operator lists the host in
+     * NYX_TRUSTED_PEERS (comma-separated) or sets NYX_AUTO_TRUST_PEERS=1.
+     * Untrusted peers are recorded but never used for gossip/heal routing.
+     */
     public function registerPeer(Request $r): JsonResponse
     {
+        if ($this->rateLimited('register', 10, 3600)) {
+            return ApiEnvelope::error('rate limited', 429);
+        }
         $b = $r->json() ?? [];
         $url = rtrim((string)($b['url'] ?? $b['base'] ?? ''), '/');
-        if ($url === '') {
-            return ApiEnvelope::error('url required', 422);
+        $pubB64 = (string)($b['public_key'] ?? '');
+        $pub = base64_decode($pubB64, true);
+        if ($url === '' || $pub === false || strlen($pub) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES) {
+            return ApiEnvelope::error('url and ed25519 public_key required', 422);
         }
-        if (!$this->isSafePeerUrl($url)) {
-            return ApiEnvelope::error('peer url not allowed', 422);
+        $guard = new SsrfGuard();
+        $reason = $guard->checkUrl($url);
+        if ($reason !== null) {
+            return ApiEnvelope::error('peer url not allowed: ' . $reason, 422);
         }
-        $host = (string)($b['host'] ?? parse_url($url, PHP_URL_HOST) ?: '');
-        $host = strtolower(preg_replace('/[^a-z0-9.\-]/', '', $host) ?? '');
-        if ($host === '') {
-            return ApiEnvelope::error('invalid host', 422);
-        }
+        $host = strtolower((string)(parse_url($url, PHP_URL_HOST) ?: ''));
         $s = $this->store();
-        $topo = $s->get('topology/nodes.json') ?? ['nodes' => []];
-        $nodes = is_array($topo['nodes'] ?? null) ? $topo['nodes'] : [];
+        $challenge = (string)($b['challenge'] ?? '');
+        $signature = base64_decode((string)($b['signature'] ?? ''), true);
+        if ($challenge === '' || $signature === false) {
+            $challenge = bin2hex(random_bytes(24));
+            $expires = ApiEnvelope::nowMs() + 300_000;
+            $s->put('federation/challenges/' . hash('sha256', $challenge) . '.json', [
+                'url' => $url, 'public_key' => $pubB64, 'expires_ms' => $expires,
+            ]);
+            return ApiEnvelope::ok(['challenge' => $challenge, 'expires_ms' => $expires,
+                'sign' => 'nyx-peer-register:<challenge>:<url>'], 202);
+        }
+        $rec = $s->get('federation/challenges/' . hash('sha256', $challenge) . '.json');
+        if (!is_array($rec) || (int)($rec['expires_ms'] ?? 0) < ApiEnvelope::nowMs()
+            || ($rec['url'] ?? '') !== $url || ($rec['public_key'] ?? '') !== $pubB64) {
+            return ApiEnvelope::error('invalid or expired challenge', 403);
+        }
+        $s->delete('federation/challenges/' . hash('sha256', $challenge) . '.json');
+        $msg = 'nyx-peer-register:' . $challenge . ':' . $url;
+        if (strlen($signature) !== SODIUM_CRYPTO_SIGN_BYTES
+            || !sodium_crypto_sign_verify_detached($signature, $msg, $pub)) {
+            return ApiEnvelope::error('invalid registration signature', 403);
+        }
+        $trustedHosts = array_filter(array_map('trim', explode(',', strtolower((string)(getenv('NYX_TRUSTED_PEERS') ?: '')))));
+        $trusted = in_array($host, $trustedHosts, true)
+            || filter_var(getenv('NYX_AUTO_TRUST_PEERS') ?: 'false', FILTER_VALIDATE_BOOLEAN);
+        $nodes = $this->nodes();
         $found = false;
         foreach ($nodes as &$n) {
-            if (!is_array($n)) {
-                continue;
-            }
             if (($n['url'] ?? '') === $url || ($n['host'] ?? '') === $host) {
-                $n['url'] = $url;
-                $n['host'] = $host;
-                $n['added_ms'] = ApiEnvelope::nowMs();
+                if (($n['public_key'] ?? $pubB64) !== $pubB64) {
+                    return ApiEnvelope::error('peer key mismatch for existing host', 409);
+                }
+                $n['url'] = $url; $n['host'] = $host; $n['public_key'] = $pubB64;
+                $n['trusted'] = $trusted; $n['updated_ms'] = ApiEnvelope::nowMs();
                 $found = true;
                 break;
             }
         }
         unset($n);
         if (!$found) {
-            $nodes[] = ['url' => $url, 'host' => $host, 'added_ms' => ApiEnvelope::nowMs()];
+            if (count($nodes) >= 64) {
+                return ApiEnvelope::error('peer registry full', 507);
+            }
+            $nodes[] = ['url' => $url, 'host' => $host, 'public_key' => $pubB64,
+                'trusted' => $trusted, 'added_ms' => ApiEnvelope::nowMs(),
+                'status' => 'unverified', 'last_check_ms' => null];
         }
-        // Cap topology size
-        if (count($nodes) > 64) {
-            $nodes = array_slice($nodes, -64);
+        $s->put('topology/nodes.json', ['nodes' => $nodes, 'updated_ms' => ApiEnvelope::nowMs()]);
+        return ApiEnvelope::ok(['registered' => true, 'host' => $host, 'trusted' => $trusted, 'count' => count($nodes)]);
+    }
+
+    /** Admin-only peer revocation. */
+    public function revokePeer(Request $r): JsonResponse
+    {
+        $dataRoot = defined('DATA_DIR') ? DATA_DIR : '';
+        $admin = new AdminAuthenticator($dataRoot);
+        if (!$admin->check((string)($r->header('X-Nyx-Admin-Token') ?? ''))) {
+            return ApiEnvelope::error('unauthorized', 401);
         }
-        $topo['nodes'] = $nodes;
-        $topo['updated_ms'] = ApiEnvelope::nowMs();
-        $s->put('topology/nodes.json', $topo);
-        return ApiEnvelope::ok(['registered' => true, 'host' => $host, 'count' => count($nodes)]);
+        $b = $r->json() ?? [];
+        $host = strtolower((string)($b['host'] ?? parse_url((string)($b['url'] ?? ''), PHP_URL_HOST) ?: ''));
+        if ($host === '') {
+            return ApiEnvelope::error('host required', 422);
+        }
+        $nodes = array_values(array_filter($this->nodes(), static fn ($n) => ($n['host'] ?? '') !== $host));
+        $this->store()->put('topology/nodes.json', ['nodes' => $nodes, 'updated_ms' => ApiEnvelope::nowMs()]);
+        return ApiEnvelope::ok(['revoked' => $host, 'count' => count($nodes)]);
     }
 
     /**
-     * Ingest gossiped messages — requires peer signature when secret is configured
-     * or when NYX_REQUIRE_PEER_SIG is true. Never trust client sender_id as authority.
+     * Ingest gossiped messages — fail closed: a valid peer signature over
+     * "timestamp_ms.nonce.body", fresh timestamp and one-time nonce are
+     * always required. A missing federation secret rejects everything.
      */
     public function gossip(Request $r): JsonResponse
     {
         $b = $r->json() ?? [];
         $dataRoot = defined('DATA_DIR') ? DATA_DIR : '';
-        $require = filter_var(getenv('NYX_REQUIRE_PEER_SIG') ?: 'false', FILTER_VALIDATE_BOOLEAN);
         $sig = (string)($r->header('X-Nyx-Peer-Sig') ?? ($b['peer_sig'] ?? ''));
         $nonce = (string)($r->header('X-Nyx-Peer-Nonce') ?? ($b['peer_nonce'] ?? ''));
+        $tsRaw = $r->header('X-Nyx-Peer-Ts') ?? ($b['peer_ts'] ?? null);
+        $ts = is_numeric($tsRaw) ? (int)$tsRaw : null;
         $rawBody = json_encode($b, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         $peerAuth = new PeerAuthenticator($dataRoot);
-        $hasSecret = is_file(rtrim($dataRoot, '/') . '/.federation_secret') || is_file(rtrim($dataRoot, '/') . '/federation_secret.txt');
-        if ($require || $hasSecret || $sig !== '') {
-            if (!$peerAuth->verifyAndConsume((string)$rawBody, $sig !== '' ? $sig : null, $nonce !== '' ? $nonce : null)) {
-                return ApiEnvelope::error('invalid peer signature', 403);
-            }
+        if (!$peerAuth->verifyRequest((string)$rawBody, $sig !== '' ? $sig : null, $nonce !== '' ? $nonce : null, $ts)) {
+            return ApiEnvelope::error('invalid peer signature', 403);
         }
 
         $messages = $b['messages'] ?? [];
@@ -190,6 +242,9 @@ final class FederationController
 
     public function heal(Request $r): JsonResponse
     {
-        return ApiEnvelope::ok(['healed' => true, 'time_ms' => ApiEnvelope::nowMs()]);
+        $dataRoot = defined('DATA_DIR') ? DATA_DIR : '';
+        $result = (new MeshEngineAdapter('', $dataRoot))->heal();
+        $status = ($result['status'] ?? '') === 'unsupported' ? 501 : 200;
+        return ApiEnvelope::ok($result + ['time_ms' => ApiEnvelope::nowMs()], $status);
     }
 }

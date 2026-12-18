@@ -7,5 +7,11 @@ pkgbase = nyx-client
 	license = custom:proprietary
 	depends = webkit2gtk-4.1
 	depends = gtk3
+	source = nyx-client
+	source = nyx-client.desktop
+	source = nyx-client.png
+	sha256sums = SKIP
+	sha256sums = SKIP
+	sha256sums = SKIP
 
 pkgname = nyx-client

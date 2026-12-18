@@ -171,10 +171,19 @@ file_put_contents($runner, '<?php define("DATA_DIR", ' . var_export($tmp, true) 
     . ' $r = new Nyx\Core\Http\Request("GET", "/api/v3/attachments/download", ["id" => "att1"], [],'
     . ' ["Authorization" => "Bearer " . ' . var_export($tokens['member'], true) . '], []);'
     . ' (new Nyx\Modules\Attachments\Presentation\Http\Controllers\AttachmentController())->download($r);');
-$out = [];
-$code = 1;
-exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($runner), $out, $code);
-assertTrue($code === 0 && implode('', $out) === 'hello-members', 'member download streams blob');
+// Array-command proc_open: no shell involved.
+$proc = proc_open(
+    [PHP_BINARY, $runner],
+    [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+    $pipes
+);
+$stdout = is_resource($proc) ? (string) stream_get_contents($pipes[1]) : '';
+if (is_resource($proc)) {
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+}
+$code = is_resource($proc) ? proc_close($proc) : 1;
+assertTrue($code === 0 && $stdout === 'hello-members', 'member download streams blob');
 echo "[PASS] Member attachment download streams the blob.\n";
 
 // Send path links the attachment to the conversation: even with the

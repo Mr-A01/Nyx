@@ -10,5 +10,6 @@
   `MHDLabs/Nyx`. `contents: write` only in the release job.
 
 All actions are pinned to immutable commit SHAs with version comments and
-run on Node 24. No signing secrets exist (Android keystore is ephemeral per
-run; Windows is unsigned); no `pull_request_target` with secrets.
+run on Node 24. Android signing uses the fixed release key from the
+`ANDROID_KEYSTORE_*` / `ANDROID_KEY_*` Actions secrets (fail-closed if
+absent; Windows is unsigned); no `pull_request_target` with secrets.

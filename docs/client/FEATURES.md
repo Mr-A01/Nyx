@@ -11,4 +11,4 @@ links in the system browser, portable data directories.
 
 Documented limitations: no background push (relay has no push sender), no
 calls (relay has no call signalling), public conversations plaintext by
-design, Android updates require uninstall/reinstall (ephemeral signing).
+design.

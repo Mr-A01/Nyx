@@ -3,9 +3,11 @@
 Assets: `NYX-Universal.apk`, `NYX-arm64-v8a.apk`, `NYX-armeabi-v7a.apk`,
 `NYX-x86_64.apk`, `NYX.aab`. Minimum Android version: API 24 (Android 7.0).
 
-**Signing:** every release build generates a fresh random ephemeral
-keystore in CI and signs all five artifacts with it. The signature therefore
-changes each release: **uninstall the previous build before installing a
-newer one** (in-place updates are not possible), and the AAB cannot sustain
-Google Play distribution. Only the public certificate fingerprint is
-published in the build log.
+**Signing:** release builds are signed with the project's fixed release
+key, supplied to CI only through the `ANDROID_KEYSTORE_BASE64`,
+`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and
+`ANDROID_KEY_PASSWORD` Actions secrets; the build fails closed if any is
+missing. The signature is stable, so in-place updates work — except from
+the v0.1.0 build, which used a one-off ephemeral key and must be
+uninstalled first. Only the public certificate fingerprint is published
+in the build log.

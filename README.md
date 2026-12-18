@@ -143,8 +143,9 @@ portable, Linux AppImage/DEB/Arch/portable, Android APK variants + AAB) are
 built by GitHub Actions and published as `NYX Client vX.Y.Z` releases in this
 repository when a `client-v*` tag is cut; until the first such release
 appears on the Releases page, build from source per
-[`docs/client/BUILD.md`](docs/client/BUILD.md). Android builds use a fresh
-ephemeral signing key per release (uninstall before updating); Windows
+[`docs/client/BUILD.md`](docs/client/BUILD.md). Android builds are signed with the project's fixed release key
+(in-place updates work from the first fixed-key release onward; the
+v0.1.0 ephemeral-signed build must be uninstalled first); Windows
 installers are currently unsigned. Docs: [`docs/client/`](docs/client/README.md).
 
 ## Repository layout & docs

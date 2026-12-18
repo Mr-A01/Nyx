@@ -50,8 +50,9 @@ final class SsrfGuard
         if ($host === '') {
             return 'missing_host';
         }
+        // parse_url() itself rejects ports > 65535 (returns false above).
         $port = (int)($parts['port'] ?? ($scheme === 'https' ? 443 : 80));
-        if ($port < 1 || $port > 65535) {
+        if ($port < 1) {
             return 'invalid_port';
         }
         if (!$allowPrivate && ($host === 'localhost' || str_ends_with($host, '.localhost')
@@ -79,7 +80,7 @@ final class SsrfGuard
     public function resolve(string $host): array
     {
         if ($this->resolver !== null) {
-            return array_values(($this->resolver)($host));
+            return ($this->resolver)($host); // callable contract: list<string>
         }
         $ips = [];
         foreach ([DNS_A, DNS_AAAA] as $type) {

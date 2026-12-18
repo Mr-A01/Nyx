@@ -110,11 +110,14 @@ function enterChatApp() {
   if (tok) hash += '&t=' + encodeURIComponent(tok);
   location.href = 'client.html' + hash;
 }
+const NYX_DEMO = (() => { return false; })();
 const demoApi = {
   async checkUsername(raw) {
     const u = String(raw || '').trim().toLowerCase();
-    const db = dbLoad();
-    return { status: db.users[u] ? 'taken' : 'available' };
+    try {
+      await nyxFetch('GET', 'api/v3/identity/username?username=' + encodeURIComponent(u));
+      return { status: 'taken' };
+    } catch (e) { return { status: e.http === 404 ? 'available' : 'unknown' }; }
   },
   async register({ username, pwhashStr, totpSecret }) {
     try {
@@ -126,7 +129,7 @@ const demoApi = {
       };
       return d;
     } catch (e) {
-      // offline fallback to local demo store
+      if (!NYX_DEMO) throw e;
       const db = dbLoad();
       db.users[username] = {
         pwhash: pwhashStr, secondaryHash: null,
@@ -139,7 +142,7 @@ const demoApi = {
     try {
       return await nyxFetch('POST', 'api/v1/auth/login', { username, password });
     } catch (e) {
-      // local fallback
+      if (!NYX_DEMO) throw e;
       return { username };
     }
   },
@@ -165,7 +168,7 @@ const demoApi = {
     try {
       return await nyxFetch('POST', 'api/v1/email/verify/start', {});
     } catch (e) {
-      // local demo fallback preserved below via original path - simplified
+      if (!NYX_DEMO) throw e;
       return { generic: true };
     }
   },
@@ -173,6 +176,7 @@ const demoApi = {
     try {
       return await nyxFetch('POST', 'api/v1/email/verify/confirm', {});
     } catch (e) {
+      if (!NYX_DEMO) throw e;
       const db = dbLoad();
       const rec = (db.emails || {})[to];
       return rec;
@@ -212,7 +216,8 @@ test("identity staging routes nyxFetch through bridge, kills demo fallback", () 
   assert.ok(!html.includes("fetch("));
   assert.ok(!html.includes("pwnedpasswords"));
   assert.ok(!html.includes("hash += '&t='"));
-  assert.ok(html.includes("native: no demo-DB fallback"));
+  assert.ok(html.includes("const NYX_DEMO = false;"), "demo auth forced off natively");
+  assert.ok(!html.includes("const NYX_DEMO = (() =>"));
   assert.ok(html.includes("api/v3/identity/username?username="));
   assert.ok(!html.includes("pwhash: pwhashStr, secondaryHash"));
   assert.ok(!html.includes("totpSecret: totpSecret"));

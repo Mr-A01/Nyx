@@ -14,8 +14,18 @@
   XChaCha20-Poly1305 vault file (`vault.nyxvault` in the app-data or
   portable data dir); passphrase required every launch, no OS-keyring
   integration yet. No plaintext downgrade: a locked vault refuses relay
-  requests. The E2EE private JWK still lives in WebView localStorage while
-  the messenger runs (same as web), namespaced per server profile.
+  requests. The E2EE private JWK is never persisted in WebView
+  localStorage: the vault is the source of truth and the bridge serves
+  the staged frontend's key storage from memory only for the session,
+  cleared on logout/vault lock. Legacy localStorage copies from older
+  builds are migrated verify-then-delete (kept untouched on failure or
+  on a vault/legacy key conflict, which is reported, never silently
+  resolved). The plaintext seed and demo-DB (TOTP) keys get the same
+  memory-only treatment. Residual exposure: while the messenger runs,
+  the private JWK exists in WebView JS memory because the E2EE
+  implementation itself is JS (same as web); moving ECDH into Rust is
+  future work. OS keyring (Android Keystore/DPAPI/Secret Service) is
+  not implemented — no Tauri 2 plugin is bundled for it.
 - Peer keys are pinned per profile; a key change blocks with a warning and
   real SHA-256 safety numbers.
 - Attachment file keys: sealed attachments use `e2ee_file_meta` v2 — the

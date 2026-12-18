@@ -2,7 +2,7 @@ name: Client CI
 on:
   pull_request:
     branches: [main]
-    paths: ["client/**", "public/**", "docs/client/**", ".github/workflows/client-*.yml"]
+    paths: ["client/**", "public/**", "docs/client/**", "tools/relay-update/**", ".github/workflows/*.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
@@ -54,3 +56,8 @@ jobs:
           cargo install cargo-audit --locked
           cargo audit --file client/core/Cargo.lock
           cargo audit --file client/src-tauri/Cargo.lock
+      - name: Relay updater tests + workflow YAML validity
+        run: |
+          python3 -m unittest discover -s tools/relay-update/tests -v
+          pip install -q pyyaml
+          python3 -c "import glob,yaml; [yaml.safe_load(open(f)) for f in glob.glob('.github/workflows/*.yml')]; print('workflow YAML OK')"

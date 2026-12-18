@@ -1,10 +1,12 @@
 //! Encrypted vault: Argon2id KDF + XChaCha20-Poly1305 AEAD.
 //!
-//! Used directly in portable mode / as encrypted fallback, and as the
-//! at-rest format whose key is wrapped by the OS keyring where available
-//! (Windows Credential Manager/DPAPI, Linux Secret Service, Android
-//! Keystore). Never a plaintext downgrade: wrong passphrase or tampering
-//! fails AEAD verification.
+//! Passphrase-unlocked encrypted file vault. OS keyring integration
+//! (Android Keystore / Windows DPAPI / Linux Secret Service) is NOT
+//! implemented: no Tauri 2 plugin for it is bundled, and adding one was
+//! judged heavier than the benefit while the passphrase vault already
+//! provides Argon2id + AEAD at rest on every platform including
+//! portable mode. Never a plaintext downgrade: wrong passphrase,
+//! corruption, or tampering fails closed.
 
 use crate::error::{CoreError, Result};
 use argon2::{Argon2, Params, Version};
@@ -133,8 +135,8 @@ impl Vault {
     }
 }
 
-/// Secret-store abstraction: OS keyring implementations wrap the vault key;
-/// the encrypted file vault is the portable/fallback implementation.
+/// Secret-store abstraction. Only the encrypted file vault implements
+/// it today; a future OS-keyring backend can slot in here.
 pub trait SecretStore {
     fn get(&self, key: &str) -> Result<Option<String>>;
     fn set(&mut self, key: &str, value: &str) -> Result<()>;
@@ -168,6 +170,30 @@ mod tests {
         let opened = Vault::open(&sealed, "correct horse battery staple").unwrap();
         assert_eq!(opened.get("profile/a/account/mahdi/session"), Some("tok"));
         assert!(Vault::open(&sealed, "wrong").is_err());
+    }
+
+    #[test]
+    fn corrupt_vault_inputs_fail_closed() {
+        // Empty, truncated, non-JSON, bad magic, bad base64, short nonce:
+        // every corruption must error, never yield an empty vault that
+        // could silently replace an existing identity.
+        assert!(Vault::open(b"", "pw-long-enough").is_err());
+        assert!(Vault::open(b"not json", "pw-long-enough").is_err());
+        let mut v = Vault::new();
+        v.set("k", "secret");
+        let sealed = v.seal("pw-long-enough").unwrap();
+        assert!(Vault::open(&sealed[..sealed.len() / 2], "pw-long-enough").is_err());
+        let text = String::from_utf8(sealed).unwrap();
+        assert!(Vault::open(
+            text.replace("NYXVAULT1", "NYXVAULT9").as_bytes(),
+            "pw-long-enough"
+        )
+        .is_err());
+        assert!(Vault::open(
+            text.replace("ciphertext_b64", "ciphertext_b64x").as_bytes(),
+            "pw-long-enough"
+        )
+        .is_err());
     }
 
     #[test]

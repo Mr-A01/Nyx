@@ -50,7 +50,7 @@ pub struct AppState {
     pending_purge: Mutex<Vec<String>>,
     vault: Mutex<Option<UnlockedVault>>,
     data_dir: Mutex<Option<PathBuf>>,
-    http: reqwest::Client,
+    http: std::sync::OnceLock<Result<reqwest::Client, String>>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -60,14 +60,18 @@ struct ProfilesFile {
     pending_purge: Vec<String>,
 }
 
-fn http_client() -> reqwest::Client {
+fn http_client() -> Result<reqwest::Client, String> {
+    // Built lazily on first relay use, never during app startup: a TLS/
+    // resolver init failure on a device must surface as a command error
+    // in the UI, not abort the process before the first frame (the
+    // reported Android launch crash class).
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(35))
         .user_agent(concat!("NYX-Client/", env!("CARGO_PKG_VERSION")))
         .build()
-        .expect("reqwest client")
+        .map_err(|e| format!("HTTP client init failed: {e}"))
 }
 
 fn profile_id_from_url(url: &str) -> String {
@@ -95,6 +99,10 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 impl AppState {
+    fn http(&self) -> Result<reqwest::Client, String> {
+        self.http.get_or_init(http_client).clone()
+    }
+
     fn data_dir(&self) -> Result<PathBuf, String> {
         self.data_dir
             .lock()
@@ -246,7 +254,7 @@ async fn add_profile(
     let id = profile_id_from_url(&url);
     let mut profile =
         ServerProfile::new(&id, &name, &url, allow_private).map_err(|e| e.to_string())?;
-    verify_profile(&state.http, &mut profile).await?;
+    verify_profile(&state.http()?, &mut profile).await?;
     {
         let mut store = state.profiles.lock().unwrap();
         if let Some(existing) = store.profiles.iter_mut().find(|p| p.id == profile.id) {
@@ -279,7 +287,7 @@ async fn update_profile(
     };
     let mut profile =
         ServerProfile::new(&id, &name, &url, allow_private).map_err(|e| e.to_string())?;
-    verify_profile(&state.http, &mut profile).await?;
+    verify_profile(&state.http()?, &mut profile).await?;
     {
         let mut store = state.profiles.lock().unwrap();
         let slot = store
@@ -308,7 +316,7 @@ async fn test_profile(state: State<'_, AppState>, id: String) -> Result<HealthIn
             .map(|p| p.relay.base.clone())
             .ok_or_else(|| format!("profile not found: {id}"))?
     };
-    probe(&state.http, &base).await
+    probe(&state.http()?, &base).await
 }
 
 #[tauri::command]
@@ -532,11 +540,11 @@ async fn relay_request(
         strip_sentinel_fields(b);
     }
     let mut req = match method_parsed {
-        Method::Get => state.http.get(&url),
-        Method::Post => state.http.post(&url),
-        Method::Put => state.http.put(&url),
-        Method::Patch => state.http.patch(&url),
-        Method::Delete => state.http.delete(&url),
+        Method::Get => state.http()?.get(&url),
+        Method::Post => state.http()?.post(&url),
+        Method::Put => state.http()?.put(&url),
+        Method::Patch => state.http()?.patch(&url),
+        Method::Delete => state.http()?.delete(&url),
     };
     if let Some(token) = state.session_token(&profile.id) {
         req = req.bearer_auth(token);
@@ -595,7 +603,7 @@ async fn relay_upload_raw(
         return Err("attachment exceeds relay 12 MiB cap".into());
     }
     let mut req = state
-        .http
+        .http()?
         .post(&url)
         .header(reqwest::header::CONTENT_TYPE, &content_type)
         .header("X-Nyx-Mime", &content_type);
@@ -656,7 +664,7 @@ async fn relay_download(
     state.require_unlocked()?;
     let profile = state.active_profile()?;
     let url = build_api_url(&profile.relay, &path).map_err(|e| e.to_string())?;
-    let mut req = state.http.get(&url);
+    let mut req = state.http()?.get(&url);
     if let Some(token) = state.session_token(&profile.id) {
         req = req.bearer_auth(token);
     }
@@ -935,23 +943,216 @@ fn spawn_opener(_url: &str) -> Result<(), String> {
     Err("opening external links is not supported on this platform yet".into())
 }
 
+// ---- Relay registry (automatic selection) ------------------------------
+//
+// Fixed HTTPS source in the fork; the URL is not user/JS-controlled.
+// Fetch is size-capped, redirects are refused by the shared client
+// policy, the document is validated + rollback-checked by core
+// selection::parse_registry, and the cache file is written atomically.
+// On any fetch/validation failure the last valid cache is used and the
+// shell is told the data may be stale; with no cache the result is an
+// explicit empty state, never a fabricated relay.
+const REGISTRY_URL: &str =
+    "https://raw.githubusercontent.com/MHDLabs/Nyx/main/registry/relays.json";
+const REGISTRY_CACHE_FILE: &str = "registry-cache.json";
+
+fn registry_summary(
+    reg: &nyx_client_core::selection::Registry,
+    source: &str,
+    decision: &str,
+    selected: Option<Value>,
+    error: Option<String>,
+) -> Value {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    json!({
+        "source": source,
+        "generated_at_utc": reg.generated_at_utc,
+        "stale": nyx_client_core::selection::registry_is_stale(reg, now),
+        "total": reg.relays.len(),
+        "online": reg.relays.iter().filter(|r| r.status == "online").count(),
+        "decision": decision,
+        "selected": selected,
+        "error": error,
+    })
+}
+
+#[tauri::command]
+async fn registry_status(state: State<'_, AppState>) -> Result<Value, String> {
+    use nyx_client_core::selection::{
+        parse_iso8601_utc, parse_registry, Candidate, Decision, HealthSnapshot, Selector,
+        REGISTRY_MAX_BYTES,
+    };
+    let dir = state.data_dir()?;
+    let cache_path = dir.join(REGISTRY_CACHE_FILE);
+    let cached_bytes = std::fs::read(&cache_path).ok();
+    let cached = cached_bytes
+        .as_deref()
+        .and_then(|b| parse_registry(b, None).ok());
+    let cached_gen = cached
+        .as_ref()
+        .and_then(|r| r.generated_at_utc.as_deref())
+        .and_then(parse_iso8601_utc);
+
+    // Short-timeout client: registry must never block startup for long.
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .user_agent(concat!("NYX-Client/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("HTTP client init failed: {e}"))?;
+
+    let mut fetch_error: Option<String> = None;
+    let mut registry = None;
+    match http.get(REGISTRY_URL).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            if resp
+                .content_length()
+                .map(|n| n as usize > REGISTRY_MAX_BYTES)
+                .unwrap_or(false)
+            {
+                fetch_error = Some("registry response too large".into());
+            } else {
+                match resp.bytes().await {
+                    Ok(bytes) if bytes.len() <= REGISTRY_MAX_BYTES => {
+                        match parse_registry(&bytes, cached_gen) {
+                            Ok(reg) => {
+                                // Atomic cache update only after validation.
+                                if let Err(e) = write_atomic(&cache_path, &bytes) {
+                                    fetch_error = Some(format!("registry cache write: {e}"));
+                                }
+                                registry = Some(reg);
+                            }
+                            Err(e) => fetch_error = Some(format!("registry rejected: {e}")),
+                        }
+                    }
+                    Ok(_) => fetch_error = Some("registry response too large".into()),
+                    Err(e) => fetch_error = Some(format!("registry download: {e}")),
+                }
+            }
+        }
+        Ok(resp) => fetch_error = Some(format!("registry HTTP {}", resp.status())),
+        Err(e) => fetch_error = Some(format!("registry fetch: {e}")),
+    }
+
+    let (reg, source) = match (registry, cached) {
+        (Some(reg), _) => (reg, "network"),
+        (None, Some(reg)) => (reg, "cache"),
+        (None, None) => {
+            return Ok(json!({
+                "source": "none",
+                "generated_at_utc": null,
+                "stale": true,
+                "total": 0,
+                "online": 0,
+                "decision": "none",
+                "selected": null,
+                "error": fetch_error,
+            }));
+        }
+    };
+
+    // Live health probes for a bounded set of eligible-by-registry relays;
+    // selection itself (eligibility/scoring/hysteresis) is core logic.
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for entry in reg
+        .relays
+        .iter()
+        .filter(|r| r.enabled && r.trust == "verified" && r.protocol == 3)
+        .take(8)
+    {
+        let t0 = std::time::Instant::now();
+        let health = match http
+            .get(format!("{}/api/v3/health", entry.url.trim_end_matches('/')))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 503 => {
+                match resp.json::<Value>().await {
+                    Ok(body) => body.get("data").map(|d| HealthSnapshot {
+                        status: d
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("degraded")
+                            .to_string(),
+                        protocol: d.get("protocol").and_then(Value::as_u64).unwrap_or(0) as u32,
+                        active_users: d.get("active_users").and_then(Value::as_u64),
+                        capacity: d.get("capacity").and_then(Value::as_u64),
+                        load_pct: d.get("load_pct").and_then(Value::as_f64),
+                        latency_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                    }),
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
+        candidates.push(Candidate {
+            entry: entry.clone(),
+            manual: false,
+            health,
+        });
+    }
+    // Stable per-install tie-break seed (not an identifier sent anywhere).
+    let install_id = profile_id_from_url(&dir.to_string_lossy());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut selector = Selector::new();
+    let decision = selector.decide(&candidates, &install_id, now);
+    let (decision_str, selected_id) = match &decision {
+        Decision::Stay(id) => ("stay", Some(id.clone())),
+        Decision::Switch(id) => ("switch", Some(id.clone())),
+        Decision::None => ("none", None),
+    };
+    let selected = selected_id.and_then(|id| {
+        candidates.iter().find(|c| c.entry.id == id).map(|c| {
+            json!({
+                "id": c.entry.id,
+                "url": c.entry.url,
+                "name": c.entry.name,
+                "score": nyx_client_core::selection::score(c),
+            })
+        })
+    });
+    Ok(registry_summary(
+        &reg,
+        source,
+        decision_str,
+        selected,
+        fetch_error,
+    ))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    // Surface panics in logcat/stderr with location instead of a silent
+    // process death; startup must never depend on optional subsystems.
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("NYX panic: {info}");
+    }));
+    let result = tauri::Builder::default()
         .manage(AppState {
             profiles: Mutex::new(ProfileStore::default()),
             pending_purge: Mutex::new(Vec::new()),
             vault: Mutex::new(None),
             data_dir: Mutex::new(None),
-            http: http_client(),
+            http: std::sync::OnceLock::new(),
         })
         .setup(|app| {
             // Portable mode: NYX_PORTABLE_DATA_DIR, or a `portable.txt`
             // marker beside the executable, keeps data in the portable
             // folder (Windows/Linux portable ZIPs).
+            #[cfg(mobile)]
+            let mut dir: Option<PathBuf> = None;
+            #[cfg(not(mobile))]
             let mut dir: Option<PathBuf> = std::env::var_os("NYX_PORTABLE_DATA_DIR")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from);
+            #[cfg(not(mobile))]
             if dir.is_none() {
                 if let Ok(exe) = std::env::current_exe() {
                     if let Some(exe_dir) = exe.parent() {
@@ -992,8 +1193,11 @@ pub fn run() {
             export_identity,
             identity_jwk,
             store_identity_jwk,
-            open_external
+            open_external,
+            registry_status
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running NYX client");
+        .run(tauri::generate_context!());
+    if let Err(e) = result {
+        eprintln!("NYX: fatal startup error: {e}");
+    }
 }

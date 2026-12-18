@@ -578,9 +578,14 @@ final class SpaceController {
     public function decideJoinRequest(Request $r): JsonResponse {
         $b = $r->json() ?? [];
         $sid = (string)($b['space_id'] ?? '');
-        $uid = AuthContext::userId($r, $b);
+        // QA P0: caller previously approved their own join request. Actor must
+        // be space admin; target is the requester named in the body.
+        $actor = AuthContext::userId($r, $b);
+        $uid = strtolower(trim((string)($b['target_id'] ?? $b['requester_id'] ?? $b['user_id'] ?? '')));
         $decision = strtolower((string)($b['decision'] ?? 'approve'));
         if ($sid === '' || $uid === '') return ApiEnvelope::error('space_id and user_id required', 422);
+        $auth = $this->assertActor($sid, $actor, 'admin');
+        if ($auth !== true) return $auth;
         $path = $this->store()->root() . "/join_requests/{$sid}/{$uid}.json";
         $req = is_file($path) ? json_decode((string)file_get_contents($path), true) : null;
         if ($decision === 'approve' || $decision === 'approved') {
@@ -788,6 +793,10 @@ public function openDm(Request $r): JsonResponse {
         $store = $this->store();
         $sp = $store->get("spaces/{$sid}.json");
         if (!is_array($sp)) return ApiEnvelope::error('space not found', 404);
+        // QA P0: anyone could add anyone (incl. self) to any space.
+        $actor = AuthContext::userId($r, $b);
+        $auth = $this->assertActor($sid, $actor, 'member');
+        if ($auth !== true) return $auth;
         // resolve username -> user_id
         $uid = $raw;
         $row = $store->get("users/{$raw}.json");
@@ -890,9 +899,13 @@ public function openDm(Request $r): JsonResponse {
         $b = $r->json() ?? [];
         $cid = (string)($b['conversation_id'] ?? $b['conv_id'] ?? $b['space_id'] ?? '');
         $uid = AuthContext::userId($r, $b);
-        if ($uid === '') $uid = strtolower(trim((string)($b['user_id'] ?? '')));
-        if ($cid === '' || $uid === '') return ApiEnvelope::error('conversation_id and user_id required', 422);
+        if ($cid === '' || $uid === '') return ApiEnvelope::error('unauthorized', 401);
         $forAll = !empty($b['for_all']);
+        // QA P0: for_all wiped everyone's messages with no role check.
+        if ($forAll) {
+            $auth = $this->assertActor($cid, $uid, 'admin');
+            if ($auth !== true) return $auth;
+        }
         $now = ApiEnvelope::nowMs();
         $s = $this->store();
         $s->put("clears/{$uid}/{$cid}.json", [

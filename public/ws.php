@@ -76,7 +76,11 @@ try {
             $sess = $store->get('sessions/' . hash('sha256', $token) . '.json');
         }
         if (is_array($sess)) {
-            $authUser = (string)($sess['user_id'] ?? $sess['username'] ?? '');
+            // QA P0: expired sessions were accepted indefinitely.
+            $exp = (int)($sess['expires_ms'] ?? 0);
+            if ($exp === 0 || $exp >= (int)floor(microtime(true) * 1000)) {
+                $authUser = (string)($sess['user_id'] ?? $sess['username'] ?? '');
+            }
         }
     }
 } catch (Throwable $e) {}

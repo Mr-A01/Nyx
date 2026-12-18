@@ -6,6 +6,7 @@ pub mod error;
 pub mod profile;
 pub mod relay;
 pub mod request;
+pub mod selection;
 pub mod session;
 pub mod vault;
 

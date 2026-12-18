@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "version": "1.46.0",
+  "channel": "stable",
+  "released_at_utc": "2026-12-18T00:00:00Z",
+  "min_from_version": "1.40.0",
+  "migration_notes": "Example only — digests are placeholders and must be replaced by the release pipeline.",
+  "artifacts": {
+    "relay": {
+      "url": "https://github.com/MHDLabs/Nyx/releases/download/relay-v1.46.0/nyx-relay-1.46.0.tar.gz",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "docker": {
+      "url": "https://ghcr.io/mhdlabs/nyx",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  }
+}

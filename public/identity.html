@@ -1532,6 +1532,23 @@ function genRecoveryCodes(n = 10) {
    Known demo limitation: shares the browser with the client (see header).
 ============================================================================ */
 const DB_KEY = 'nyx.demo.db.v1';
+// Demo/localStorage auth is OFF in production. It is available only as an
+// explicit developer opt-in on a local origin: identity.html?demo=1
+// Everywhere else, relay failures surface as errors — never fake success.
+const NYX_DEMO = (() => {
+  try {
+    const local = ['localhost', '127.0.0.1', ''].includes(location.hostname);
+    return local && new URLSearchParams(location.search).get('demo') === '1';
+  } catch (e) { return false; }
+})();
+function demoGuard() {
+  if (!NYX_DEMO) throw Object.assign(
+    new Error('This operation is not available on this relay.'), { code: 'UNSUPPORTED' });
+}
+function sessionToken() {
+  try { const s = JSON.parse(localStorage.getItem('nyx.session.v1') || 'null'); return s && s.token; }
+  catch (e) { return null; }
+}
 const RESERVED = new Set(['nyx', 'admin', 'root', 'system', 'support', 'help', 'moderator', 'mod', 'administrator', 'null', 'undefined', 'everyone', 'all', 'security', 'info', 'api']);
 
 function dbLoad() { try { return JSON.parse(localStorage.getItem(DB_KEY)) || { users: {}, sessions: [], events: [], emails: {} }; } catch (e) { return { users: {}, sessions: [], events: [], emails: {} }; } }
@@ -1598,8 +1615,13 @@ const demoApi = {
     if (!/^[a-z0-9_]{3,32}$/.test(u)) return { status: 'invalid' };
     if (/[\u0000-\u001f\u007f]/.test(String(raw || ''))) return { status: 'invalid' };
     if (RESERVED.has(u)) return { status: 'reserved' };
-    const db = dbLoad();
-    return { status: db.users[u] ? 'taken' : 'available' };
+    if (NYX_DEMO) { const db = dbLoad(); return { status: db.users[u] ? 'taken' : 'available' }; }
+    try {
+      await nyxFetch('GET', 'api/v3/identity/username?username=' + encodeURIComponent(u));
+      return { status: 'taken' };
+    } catch (e) {
+      return { status: e && e.http === 404 ? 'available' : 'unknown' };
+    }
   },
 
   // POST /api/v1/identity/register — server-authoritative duplicate & policy checks
@@ -1633,7 +1655,8 @@ const demoApi = {
     } catch (e) {
       if (e.code === 'DUPLICATE' || e.http === 409) throw Object.assign(new Error('Username already taken.'), { code: 'DUPLICATE' });
       if (e.code === 'RATE_LIMITED' || e.http === 429) throw e;
-      // offline fallback to local demo store
+      if (!NYX_DEMO) throw e;
+      // offline fallback to local demo store (explicit dev demo only)
       const rl = rateLimit('register', 8, 60000);
       if (rl.blocked) throw Object.assign(new Error('Too many attempts. Try again later.'), { code: 'RATE_LIMITED' });
       const db = dbLoad();
@@ -1660,7 +1683,8 @@ const demoApi = {
     } catch (e) {
       if (e.http === 401) throw Object.assign(new Error('Invalid username or password.'), { code: 'INVALID_CREDENTIALS' });
       if (e.code === 'RATE_LIMITED' || e.http === 429) throw e;
-      // local fallback
+      if (!NYX_DEMO) throw e;
+      // local fallback (explicit dev demo only)
       const rl = rateLimit('login:' + u, 5, 15000);
       if (rl.blocked) throw Object.assign(new Error(`Too many attempts. Wait ${Math.ceil(rl.retryMs / 1000)}s.`), { code: 'RATE_LIMITED' });
       await sleep(180);
@@ -1676,6 +1700,7 @@ const demoApi = {
   },
 
   async verifySecondary(username, secret) {
+    if (!NYX_DEMO) return nyxFetch('POST', 'api/v3/auth/secondary/verify', { username, secret });
     const db = dbLoad(); const user = db.users[username];
     if (!user || !user.secondaryHash) throw Object.assign(new Error('Invalid credentials.'), { code: 'INVALID_CREDENTIALS' });
     const h = hex(await CryptoSvc.sha256(secret + '::' + user.username));
@@ -1690,6 +1715,7 @@ const demoApi = {
     } catch (e) {
       if (e.http === 401) throw Object.assign(new Error('Invalid authentication code.'), { code: 'INVALID_CODE' });
       if (e.code === 'RATE_LIMITED' || e.http === 429) throw e;
+      if (!NYX_DEMO) throw e;
       const rl = rateLimit('mfa:' + username, 6, 20000);
       if (rl.blocked) throw Object.assign(new Error(`Too many attempts. Wait ${Math.ceil(rl.retryMs / 1000)}s.`), { code: 'RATE_LIMITED' });
       const db = dbLoad(); const user = db.users[username];
@@ -1709,6 +1735,7 @@ const demoApi = {
       if (e.http === 401) throw Object.assign(new Error('Invalid recovery code.'), { code: 'INVALID_CODE' });
       if (e.code === 'RATE_LIMITED' || e.http === 429) throw e;
     }
+    if (!NYX_DEMO) throw Object.assign(new Error('Invalid recovery code.'), { code: 'INVALID_CODE' });
     const rl = rateLimit('rc:' + username, 6, 20000);
     if (rl.blocked) throw Object.assign(new Error(`Too many attempts. Wait ${Math.ceil(rl.retryMs / 1000)}s.`), { code: 'RATE_LIMITED' });
     const db = dbLoad(); const user = db.users[username];
@@ -1723,6 +1750,11 @@ const demoApi = {
   },
 
   async storeRecoveryCodes(username, codes) {
+    if (!NYX_DEMO) {
+      const tok = sessionToken();
+      if (!tok) throw Object.assign(new Error('Sign in before storing recovery codes.'), { code: 'UNSUPPORTED' });
+      return nyxFetch('POST', 'api/v3/auth/recovery-codes/store', { codes }, tok);
+    }
     const db = dbLoad(); const user = db.users[username]; if (!user) return;
     user.recoveryHashes = await Promise.all(codes.map(c => CryptoSvc.sha256(c.trim().toUpperCase()).then(hex)));
     dbSave(db);
@@ -1730,6 +1762,7 @@ const demoApi = {
 
   // POST /api/v1/session — session issued only after all checks pass
   async createSession(username) {
+    demoGuard(); // real sessions are issued by relay login/register only
     const db = dbLoad();
     const s = { id: CryptoSvc.randomHex(16), username, createdAt: Date.now(), lastSeen: Date.now(), ua: (navigator.userAgent || 'unknown').slice(0, 80) };
     db.sessions.push(s);
@@ -1738,6 +1771,11 @@ const demoApi = {
     return s.id;
   },
   async revokeSession(token) {
+    if (!NYX_DEMO) {
+      const tok = sessionToken();
+      if (tok && token === tok) return nyxFetch('POST', 'api/v3/auth/logout', {}, tok);
+      return nyxFetch('POST', 'api/v3/security/sessions/revoke', { session_id: token }, tok);
+    }
     const db = dbLoad();
     const s = db.sessions.find(x => x.id === token);
     db.sessions = db.sessions.filter(x => x.id !== token);
@@ -1745,12 +1783,21 @@ const demoApi = {
     dbSave(db);
   },
   async revokeAllExcept(username, token) {
+    if (!NYX_DEMO) return nyxFetch('POST', 'api/v3/sessions/revoke-others', {}, sessionToken());
     const db = dbLoad();
     db.sessions = db.sessions.filter(s => !(s.username === username && s.id !== token));
     db.events.unshift({ time: Date.now(), username, type: 'session.revoked_all', detail: 'All other sessions revoked' });
     dbSave(db);
   },
-  listSessions(username) { return dbLoad().sessions.filter(s => s.username === username); },
+  listSessions(username) { return NYX_DEMO ? dbLoad().sessions.filter(s => s.username === username) : (demoApi._sessionsCache || []); },
+  async fetchSessions() {
+    if (NYX_DEMO) return demoApi.listSessions(session && session.username);
+    const d = await nyxFetch('GET', 'api/v3/security/sessions', undefined, sessionToken());
+    demoApi._sessionsCache = (d.sessions || []).map(x => ({
+      id: x.session_id, ua: x.user_agent || x.device_id || 'Session',
+      createdAt: x.created_ms, lastSeen: x.last_seen_ms, current: !!x.current }));
+    return demoApi._sessionsCache;
+  },
   getSession(token) {
     const db = dbLoad(); const s = db.sessions.find(x => x.id === token);
     if (s) { s.lastSeen = Date.now(); dbSave(db); }
@@ -1777,7 +1824,8 @@ const demoApi = {
       }
       return { generic: true, demoCode: d.dev_code || null, maskedTo: d.maskedTo || null, expiresMin: d.expires_min || 10 };
     } catch (e) {
-      // local demo fallback preserved below via original path - simplified
+      if (!NYX_DEMO) throw e;
+      // local demo fallback (explicit dev demo only)
       const db = dbLoad();
       const code = String(Math.floor(100000 + Math.random() * 900000));
       const to = String(usernameOrEmail).toLowerCase();
@@ -1798,8 +1846,9 @@ const demoApi = {
         const sess = { token: d.session || d.token, session: d.session || d.token, username: u || d.username, displayName: d.displayName || u || '', messaging: d.messaging || null };
         try { if (typeof saveSession === 'function') saveSession(sess); else { localStorage.setItem('nyx.session.v1', JSON.stringify(sess)); sessionStorage.setItem('nyx.session', JSON.stringify(sess)); } } catch (e) {}
       }
-      return { ok: true, username: u, purpose: d.purpose, session: d.session || d.token || null, messaging: d.messaging || null };
+      return { ok: true, username: u, purpose: d.purpose, reset_token: d.reset_token || null, session: d.session || d.token || null, messaging: d.messaging || null };
     } catch (e) {
+      if (!NYX_DEMO) throw e;
       const db = dbLoad();
       const rec = (db.emails || {})[String(to).toLowerCase()];
       if (!rec) throw Object.assign(new Error('No pending verification. Request a new code.'), { code: 'NONE' });
@@ -1817,7 +1866,12 @@ const demoApi = {
   },
 
   // Recovery reset — consumes single-use token, rotates verifier, revokes sessions
-  async recoveryReset(username, newPasswordVerifier) {
+  async recoveryReset(username, newPasswordVerifier, plainPassword, resetToken, recoveryCode) {
+    if (!NYX_DEMO) {
+      return nyxFetch('POST', 'api/v3/auth/password/reset', {
+        username, new_password: plainPassword,
+        reset_token: resetToken || undefined, recovery_code: recoveryCode || undefined });
+    }
     await sleep(250);
     const db = dbLoad();
     const user = db.users[username];
@@ -1831,7 +1885,13 @@ const demoApi = {
     return { ok: true };
   },
 
-  async changePassword(username, newVerifier) {
+  async changePassword(username, newVerifier, plain) {
+    if (!NYX_DEMO) {
+      if (!plain || !plain.current || !plain.next) throw Object.assign(
+        new Error('Current and new password are required.'), { code: 'UNSUPPORTED' });
+      return nyxFetch('POST', 'api/v3/auth/password/change',
+        { current_password: plain.current, new_password: plain.next }, sessionToken());
+    }
     const db = dbLoad(); const user = db.users[username];
     if (!user) throw Object.assign(new Error('Account not found.'), { code: 'INVALID' });
     user.pwhash = newVerifier;
@@ -1840,14 +1900,29 @@ const demoApi = {
     return { ok: true };
   },
 
-  events(username, limit = 30) { return dbLoad().events.filter(e => e.username === username).slice(0, limit); },
+  events(username, limit = 30) { return NYX_DEMO ? dbLoad().events.filter(e => e.username === username).slice(0, limit) : []; },
 
   setUserFields(username, patch, eventType, detail) {
+    if (!NYX_DEMO && patch && ('totpEnabled' in patch || 'passkeyCred' in patch)) {
+      // Security factors change only through real relay endpoints
+      // (enrollTotp/disableTotp); passkey registration is unsupported.
+      throw Object.assign(new Error('Use the relay security endpoints for this change.'),
+        { code: 'UNSUPPORTED' });
+    }
     const db = dbLoad(); const user = db.users[username];
     if (!user) return;
     Object.assign(user, patch);
     db.events.unshift({ time: Date.now(), username, type: eventType, detail });
     dbSave(db);
+  },
+
+  async enrollTotp(secret, code) {
+    if (NYX_DEMO) return { ok: true };
+    return nyxFetch('POST', 'api/v3/auth/mfa/enroll', { secret, code }, sessionToken());
+  },
+  async disableTotp(password) {
+    if (NYX_DEMO) return { ok: true };
+    return nyxFetch('POST', 'api/v3/auth/mfa/disable', { password }, sessionToken());
   },
 };
 
@@ -3369,7 +3444,7 @@ function vRecoverReset() {
         setBtnLoading(btn, true, 'Rotating credentials…');
         try {
           const verifier = CryptoSvc.pwhashStr(p1.value, 3, 65536);
-          await demoApi.recoveryReset(rc.username, verifier);
+          await demoApi.recoveryReset(rc.username, verifier, p1.value, (state.recovery && state.recovery.resetToken) || rc.resetToken, rc.recoveryCode);
           setBtnLoading(btn, false);
           state.pendingSuccess = { from: 'recovery', note: 'Password reset complete. All sessions were revoked and two-factor authentication was removed. Sign in with your new password, then re-enroll 2FA and download a fresh identity backup in Security Settings.' };
           state.recovery = null;
@@ -3465,10 +3540,10 @@ function vAccount() {
           <div class="srow">
             <span class="si">${IC.monitor}</span>
             <span class="sm">
-              <span class="sn">${esc((s.ua || 'Session').split(') ')[0].slice(0, 46))}… ${s.id === session.token ? '<span class="tagthis">This device</span>' : ''}</span>
+              <span class="sn">${esc((s.ua || 'Session').split(') ')[0].slice(0, 46))}… ${(s.current || s.id === session.token) ? '<span class="tagthis">This device</span>' : ''}</span>
               <span class="sd">created ${fmtTime(s.createdAt)} · last seen ${fmtTime(s.lastSeen)} · ${esc(s.id.slice(0, 8))}…</span>
             </span>
-            ${s.id !== session.token ? `<button class="btn" data-revoke="${esc(s.id)}" style="padding:6px 12px;font-size:11px">Revoke</button>` : ''}
+            ${(!s.current && s.id !== session.token) ? `<button class="btn" data-revoke="${esc(s.id)}" style="padding:6px 12px;font-size:11px">Revoke</button>` : ''}
           </div>`).join('') : '<div class="hint">No sessions recorded.</div>'}
       </div>
 
@@ -3481,6 +3556,9 @@ function vAccount() {
         <button class="btn danger" id="a-logout">${IC.lock}<span>Sign out</span></button>
       </div>`,
     bind(root) {
+      if (!NYX_DEMO && !demoApi._sessionsCache) {
+        demoApi.fetchSessions().then(() => render({ force: true })).catch(() => {});
+      }
       $('#a-logout', root).onclick = async () => {
         await demoApi.revokeSession(session.token);
         clearSession();
@@ -3516,7 +3594,9 @@ function vAccount() {
           }
           const ok = await reauthModal(user, 'Disabling TOTP removes your second factor.');
           if (!ok) return;
-          demoApi.setUserFields(user.username, { totpEnabled: false, totpSecret: null }, 'mfa.removed', 'TOTP disabled');
+          try { await demoApi.disableTotp(typeof ok === 'string' ? ok : ''); }
+          catch (e) { toast(e.message || 'TOTP disable failed on relay', 'crit'); return; }
+          if (NYX_DEMO) demoApi.setUserFields(user.username, { totpEnabled: false, totpSecret: null }, 'mfa.removed', 'TOTP disabled');
           toast('TOTP disabled', 'warn');
           render({ force: true });
         } else {
@@ -3527,6 +3607,7 @@ function vAccount() {
         if (user.passkeyCred) {
           const ok = await reauthModal(user, 'Removing your passkey deletes the registered credential.');
           if (!ok) return;
+          if (!NYX_DEMO) { toast('Passkey removal is not supported by this relay yet', 'warn'); return; }
           demoApi.setUserFields(user.username, { passkeyCred: null }, 'passkey.removed', 'Passkey removed');
           render({ force: true });
         } else {
@@ -3542,6 +3623,7 @@ function vAccount() {
                 timeout: 60000,
               }
             });
+            if (!NYX_DEMO) { toast('Passkey registration is not supported by this relay yet (no WebAuthn endpoint)', 'warn'); return; }
             demoApi.setUserFields(user.username, { passkeyCred: { id: cred.id, type: cred.type } }, 'passkey.registered', 'Passkey registered (real WebAuthn ceremony)');
             toast('Passkey registered', 'ok');
             render({ force: true });
@@ -3586,9 +3668,10 @@ function reauthModal(user, reason) {
       if (!pw) return;
       setBtnLoading($('#ra-ok', m), true, 'Verifying…');
       let ok = false;
-      try { ok = await CryptoSvc.pwhashStrVerify(user.pwhash, pw); } catch (e) { ok = false; }
+      if (NYX_DEMO) { try { ok = await CryptoSvc.pwhashStrVerify(user.pwhash, pw); } catch (e) { ok = false; } }
+      else { try { await nyxFetch('POST', 'api/v3/auth/login', { username: user.username, password: pw }); ok = true; } catch (e) { ok = false; } }
       setBtnLoading($('#ra-ok', m), false);
-      if (ok) { done = true; closeModal(); resolve(true); }
+      if (ok) { done = true; closeModal(); resolve(pw); }
       else { msg.className = 'fmsg err'; msg.innerHTML = IC.crit + '<span>Incorrect password.</span>'; msg.classList.remove('hidden'); }
     };
     $('#ra-pw', m).addEventListener('keydown', e => { if (e.key === 'Enter') $('#ra-ok', m).click(); });
@@ -3623,7 +3706,7 @@ function changePasswordModal(user) {
     const msg = $('#cp-msg', m);
     const fail = txt => { msg.className = 'fmsg err'; msg.innerHTML = IC.crit + `<span>${esc(txt)}</span>`; msg.classList.remove('hidden'); };
     let ok = false;
-    try { ok = await CryptoSvc.pwhashStrVerify(user.pwhash, oldPw); } catch (e) {}
+    if (NYX_DEMO) { try { ok = await CryptoSvc.pwhashStrVerify(user.pwhash, oldPw); } catch (e) {} } else ok = !!oldPw; // relay verifies current password
     if (!ok) return fail('Current password is incorrect.');
     const ev = evalPassword(newPw, user.username);
     if (ev.policyFail) return fail('New password does not meet the security policy.');
@@ -3632,7 +3715,7 @@ function changePasswordModal(user) {
     if (br.status === 'breached') return fail('New password appears in known breach data.');
     setBtnLoading($('#cp-ok', m), true, 'Rotating verifier…');
     const verifier = await CryptoSvc.pwhashStr(newPw);
-    await demoApi.changePassword(user.username, verifier);
+    await demoApi.changePassword(user.username, verifier, { current: oldPw, next: newPw });
     await demoApi.revokeAllExcept(user.username, session.token);
     setBtnLoading($('#cp-ok', m), false);
     closeModal();
@@ -3711,7 +3794,9 @@ function totpEnrollModal(user) {
     const ok = await totpVerify(secret, code);
     setBtnLoading($('#te-ok', m), false);
     if (!ok) { msg.className = 'fmsg err'; msg.innerHTML = IC.crit + '<span>Invalid code. Check your device clock.</span>'; msg.classList.remove('hidden'); return; }
-    demoApi.setUserFields(user.username, { totpEnabled: true, totpSecret: secret }, 'mfa.enrolled', 'TOTP enabled');
+    try { await demoApi.enrollTotp(secret, code); }
+    catch (e) { msg.className = 'fmsg err'; msg.innerHTML = IC.crit + '<span>' + esc(e.message || 'Enrollment failed on relay') + '</span>'; msg.classList.remove('hidden'); return; }
+    if (NYX_DEMO) demoApi.setUserFields(user.username, { totpEnabled: true, totpSecret: secret }, 'mfa.enrolled', 'TOTP enabled');
     const codes = genRecoveryCodes();
     await demoApi.storeRecoveryCodes(user.username, codes);
     closeModal();

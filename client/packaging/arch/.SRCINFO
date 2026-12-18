@@ -1,6 +1,6 @@
 pkgbase = nyx-client
 	pkgdesc = NYX federated E2EE messenger client (Tauri)
-	pkgver = 0.1.0
+	pkgver = 0.1.1
 	pkgrel = 1
 	url = https://github.com/MHDLabs/Nyx
 	arch = x86_64

@@ -14,10 +14,11 @@ class FakeStorage {
   get length() { return this.map.size; }
 }
 
-function loadBridge({ session, invokeImpl, pathname = "/client.html" } = {}) {
+function loadBridge({ session, invokeImpl, pathname = "/client.html", seedLocal = {} } = {}) {
   const calls = [];
   const localStorage = new FakeStorage();
   const sessionStorage = new FakeStorage();
+  for (const [k, v] of Object.entries(seedLocal)) localStorage.setItem(k, v);
   localStorage.setItem("nyx.native.profile",
     JSON.stringify({ id: "srv-abc", base: "https://relay.example/nyx" }));
   const invoke = async (cmd, args) => {
@@ -157,4 +158,121 @@ test("bridge logout calls relay logout then clears vault session", async () => {
   assert.ok(cmds.includes("relay_request"));
   assert.ok(cmds.includes("clear_session"));
   assert.equal(localStorage.map.get("nyx@srv-abc:nyx.session.v1"), undefined);
+});
+
+// ---- E2EE private-key isolation & legacy migration -------------------
+const JWK_PRIV = { kty: "EC", crv: "P-256", x: "X".repeat(43), y: "Y".repeat(43), d: "D".repeat(43) };
+const JWK_PUB = { kty: "EC", crv: "P-256", x: JWK_PRIV.x, y: JWK_PRIV.y };
+const LS_KEY = "nyx.e2ee.ecdh.v2.mahdi";
+const RAW_KEY = "nyx@srv-abc:" + LS_KEY;
+const legacyValue = JSON.stringify({ publicKey: JWK_PUB, privateKey: JWK_PRIV, alg: "P-256", created: 1 });
+const flush = () => new Promise((r) => setTimeout(r, 20));
+function vaultInvoke(state) {
+  return async (cmd, args) => {
+    if (cmd === "session_state") return authedSession;
+    if (cmd === "identity_jwk") {
+      if (state.locked) throw new Error("vault locked");
+      return state.bundle;
+    }
+    if (cmd === "store_identity_jwk") {
+      if (state.storeFails) throw new Error("persist failed");
+      if (!state.verifyFails) {
+        state.bundle = { username: "mahdi", private_jwk: args.privateJwk, public_jwk: args.publicJwk };
+      }
+      return true;
+    }
+    return { status: 200, body: { ok: true, data: {} } };
+  };
+}
+const noJwkPersisted = (localStorage) =>
+  ![...localStorage.map.entries()].some(([k, v]) => k.includes("e2ee.ecdh") || v.includes(JWK_PRIV.d));
+
+test("sensitive keys are memory-only, never persisted or enumerated raw", async () => {
+  const { window, localStorage, native } = loadBridge({ session: authedSession });
+  await native.ready; await flush();
+  window.localStorage.setItem(LS_KEY, legacyValue);
+  window.localStorage.setItem("nyx_msg_seed_v1_mahdi_open", "seed");
+  window.localStorage.setItem("nyx.demo.db.v1", "{}");
+  assert.ok(noJwkPersisted(localStorage));
+  assert.equal(localStorage.map.has("nyx@srv-abc:nyx_msg_seed_v1_mahdi_open"), false);
+  assert.equal(window.localStorage.getItem(LS_KEY), legacyValue);
+  assert.ok(native._test.sensitiveKeys().includes(LS_KEY));
+});
+
+test("legacy JWK migrates to vault, verified, then deleted from storage", async () => {
+  const state = { bundle: null };
+  const { window, localStorage, native } = loadBridge({
+    session: authedSession, invokeImpl: vaultInvoke(state),
+    seedLocal: { [RAW_KEY]: legacyValue },
+  });
+  await native.ready; await flush();
+  assert.equal(state.bundle.private_jwk.d, JWK_PRIV.d);
+  assert.ok(noJwkPersisted(localStorage), "no JWK left in localStorage after migration");
+  assert.equal(JSON.parse(window.localStorage.getItem(LS_KEY)).privateKey.d, JWK_PRIV.d);
+  assert.equal(native.identityMigration, "migrated");
+});
+
+test("migration store failure keeps legacy copy and key usable (rollback)", async () => {
+  const state = { bundle: null, storeFails: true };
+  const { window, localStorage, native } = loadBridge({
+    session: authedSession, invokeImpl: vaultInvoke(state),
+    seedLocal: { [RAW_KEY]: legacyValue },
+  });
+  await native.ready; await flush();
+  assert.equal(localStorage.map.get(RAW_KEY), legacyValue);
+  assert.equal(JSON.parse(window.localStorage.getItem(LS_KEY)).privateKey.d, JWK_PRIV.d);
+  assert.equal(native.identityMigration, "pending");
+});
+
+test("interrupted migration (read-back mismatch) keeps legacy copy", async () => {
+  const state = { bundle: null, verifyFails: true };
+  const { localStorage, native } = loadBridge({
+    session: authedSession, invokeImpl: vaultInvoke(state),
+    seedLocal: { [RAW_KEY]: legacyValue },
+  });
+  await native.ready; await flush();
+  assert.equal(localStorage.map.get(RAW_KEY), legacyValue);
+  assert.equal(native.identityMigration, "pending");
+});
+
+test("locked vault: legacy kept, memory seeded, state locked", async () => {
+  const state = { bundle: null, locked: true };
+  const { window, localStorage, native } = loadBridge({
+    session: authedSession, invokeImpl: vaultInvoke(state),
+    seedLocal: { [RAW_KEY]: legacyValue },
+  });
+  await native.ready; await flush();
+  assert.equal(localStorage.map.get(RAW_KEY), legacyValue);
+  assert.equal(JSON.parse(window.localStorage.getItem(LS_KEY)).privateKey.d, JWK_PRIV.d);
+  assert.equal(native.identityMigration, "locked");
+});
+
+test("vault/legacy key conflict never discards either identity", async () => {
+  const other = { ...JWK_PRIV, x: "Z".repeat(43), d: "E".repeat(43) };
+  const state = { bundle: { username: "mahdi", private_jwk: other, public_jwk: { ...JWK_PUB, x: other.x } } };
+  const { window, localStorage, native } = loadBridge({
+    session: authedSession, invokeImpl: vaultInvoke(state),
+    seedLocal: { [RAW_KEY]: legacyValue },
+  });
+  await native.ready; await flush();
+  assert.equal(localStorage.map.get(RAW_KEY), legacyValue);
+  assert.equal(JSON.parse(window.localStorage.getItem(LS_KEY)).privateKey.d, JWK_PRIV.d);
+  assert.equal(native.identityMigration, "conflict");
+});
+
+test("vault identity seeds memory only; logout clears it", async () => {
+  const state = { bundle: { username: "mahdi", private_jwk: JWK_PRIV, public_jwk: JWK_PUB } };
+  const { window, localStorage, native } = loadBridge({
+    session: authedSession, invokeImpl: vaultInvoke(state),
+    seedLocal: { "nyx@srv-abc:nyx_msg_seed_v1_mahdi_open": "seed",
+                 "nyx@srv-abc:nyx.demo.db.v1": "{\"totp\":1}" },
+  });
+  await native.ready; await flush();
+  assert.ok(noJwkPersisted(localStorage));
+  assert.equal(localStorage.map.has("nyx@srv-abc:nyx_msg_seed_v1_mahdi_open"), false);
+  assert.equal(localStorage.map.has("nyx@srv-abc:nyx.demo.db.v1"), false);
+  assert.equal(JSON.parse(window.localStorage.getItem(LS_KEY)).privateKey.d, JWK_PRIV.d);
+  await native.logout();
+  assert.equal(window.localStorage.getItem(LS_KEY), null);
+  assert.equal(native._test.sensitiveKeys().length, 0);
 });

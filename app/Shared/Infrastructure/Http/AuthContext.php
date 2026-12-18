@@ -17,6 +17,10 @@ final class AuthContext
         // 1) Session attached by Application after SessionAuthenticator
         $fromGlobal = (string)(($GLOBALS['nyx_auth']['user_id'] ?? '') ?: '');
         if ($fromGlobal !== '') {
+            if (!empty($GLOBALS['nyx_auth']['mfa_pending'])
+                && !\Nyx\Core\Security\Authentication\SessionAuthenticator::mfaPendingAllowed($r?->path() ?? '')) {
+                return '';
+            }
             return strtolower($fromGlobal);
         }
 
@@ -31,6 +35,10 @@ final class AuthContext
                     $expires = (int)($sess['expires_ms'] ?? 0);
                     if ($expires > 0 && $expires < (int)floor(microtime(true) * 1000)) {
                         $store->delete('sessions/' . $token . '.json');
+                        return '';
+                    }
+                    if (!empty($sess['mfa_pending'])
+                        && !\Nyx\Core\Security\Authentication\SessionAuthenticator::mfaPendingAllowed($r?->path() ?? '')) {
                         return '';
                     }
                     $uid = strtolower((string)($sess['user_id'] ?? $sess['uid'] ?? ''));

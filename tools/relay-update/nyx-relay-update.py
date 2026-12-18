@@ -7,7 +7,7 @@ SHA-256 matches the manifest. No downgrade, no unverified execution,
 backup before swap, atomic rename activation, rollback on health failure.
 Stdlib only. See docs/deployment/RELAY-UPDATES.md.
 """
-import argparse, hashlib, json, os, random, re, shutil, subprocess, sys
+import argparse, hashlib, json, os, random, re, shlex, shutil, subprocess, sys
 import tarfile, tempfile, time, urllib.request, urllib.parse
 from pathlib import Path
 
@@ -26,8 +26,11 @@ def parse_version(v):
     return tuple(int(x) for x in m.groups())
 
 def fetch(url, limit, allow_file=False):
-    scheme = urllib.parse.urlparse(url).scheme
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme
     if scheme == "https":
+        if not url.startswith("https://") or not parsed.hostname or parsed.username:
+            raise UpdateError(f"refusing malformed HTTPS URL: {url}")
         req = urllib.request.Request(url, headers={"User-Agent": "nyx-relay-update/1"})
         with urllib.request.urlopen(req, timeout=60) as r:
             if urllib.parse.urlparse(r.geturl()).scheme != "https":
@@ -81,14 +84,24 @@ def safe_extract(tar_path, dest):
             target = (dest / member.name).resolve()
             if not str(target).startswith(str(dest) + os.sep) and target != dest:
                 raise UpdateError(f"unsafe path in artifact: {member.name}")
-            if member.issym() or member.islnk():
-                raise UpdateError(f"links not allowed in artifact: {member.name}")
-        tf.extractall(dest)  # paths validated above
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif member.isreg():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src = tf.extractfile(member)
+                if src is None:
+                    raise UpdateError(f"unreadable file in artifact: {member.name}")
+                with src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out)
+            else:  # links, devices, fifos: never materialise
+                raise UpdateError(f"unsupported entry in artifact: {member.name}")
 
 def health_check(cmd, timeout=120):
     if not cmd:
         return True
-    r = subprocess.run(cmd, shell=True, timeout=timeout)
+    # Operator-supplied command, executed as argv (no shell): pipes and
+    # redirection are intentionally unsupported.
+    r = subprocess.run(shlex.split(cmd), timeout=timeout)
     return r.returncode == 0
 
 def update_manual(manifest, artifact_name, install_dir, current,
@@ -175,7 +188,7 @@ def main(argv=None):
     p.add_argument("--compose-file", default="docker-compose.yml")
     p.add_argument("--service", default="nyx")
     p.add_argument("--image", default="ghcr.io/mhdlabs/nyx")
-    p.add_argument("--health-cmd", help="shell command; nonzero exit rolls back")
+    p.add_argument("--health-cmd", help="command (argv, no shell); nonzero exit rolls back")
     p.add_argument("--allow-downgrade", action="store_true")
     p.add_argument("--allow-file", action="store_true",
                    help="TEST/OFFLINE ONLY: allow file:// manifest+artifact")

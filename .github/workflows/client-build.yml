@@ -368,14 +368,26 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
             -n nyx-test -k "system-images;android-35;google_apis;x86_64" --force
+          test -f "$ANDROID_AVD_HOME/nyx-test.ini"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -qx nyx-test
       - name: Boot emulator, install, launch, assert alive
         run: |
           set -euo pipefail
           export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          emulator -list-avds | grep -qx nyx-test
           emulator -avd nyx-test -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect &
-          adb wait-for-device
+          EMU_PID=$!
+          deadline=$((SECONDS + 120))
+          until adb get-state >/dev/null 2>&1; do
+            kill -0 "$EMU_PID" 2>/dev/null || { echo "emulator process exited during boot" >&2; exit 1; }
+            [ "$SECONDS" -lt "$deadline" ] || { echo "adb device timeout" >&2; exit 1; }
+            sleep 3
+          done
           deadline=$((SECONDS + 300))
           until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do
             [ "$SECONDS" -lt "$deadline" ] || { echo "emulator boot timeout" >&2; exit 1; }

@@ -133,8 +133,12 @@ jobs:
           smoke() {
             xvfb-run -a "$@" & pid=$!
             sleep 12
-            if ! kill -0 "$pid" 2>/dev/null; then wait "$pid"; echo "process exited early: $*" >&2; exit 1; fi
-            kill "$pid"; wait "$pid" 2>/dev/null; echo "launch smoke OK: $*"
+            if ! kill -0 "$pid" 2>/dev/null; then rc=0; wait "$pid" 2>/dev/null || rc=$?; echo "process exited early (rc=$rc): $*" >&2; exit 1; fi
+            kill "$pid"
+            rc=0; wait "$pid" 2>/dev/null || rc=$?
+            # 0 = clean SIGTERM shutdown, 143 = terminated by our SIGTERM.
+            if [ "$rc" -ne 0 ] && [ "$rc" -ne 143 ]; then echo "unexpected exit $rc after SIGTERM: $*" >&2; exit 1; fi
+            echo "launch smoke OK: $*"
           }
           smoke /usr/bin/nyx-client
           (cd /tmp && rm -rf squashfs-root && "$GITHUB_WORKSPACE/dist-release/NYX-x86_64.AppImage" --appimage-extract >/dev/null)
@@ -197,7 +201,10 @@ jobs:
               xvfb-run -a /usr/bin/nyx-client & pid=$!
               sleep 12
               kill -0 "$pid" || { echo "arch build exited during startup" >&2; exit 1; }
-              kill "$pid"; echo "arch install+launch smoke OK"
+              kill "$pid"
+              rc=0; wait "$pid" 2>/dev/null || rc=$?
+              if [ "$rc" -ne 0 ] && [ "$rc" -ne 143 ]; then echo "unexpected exit $rc after SIGTERM" >&2; exit 1; fi
+              echo "arch install+launch smoke OK"
               cp "$pkg" /out/nyx-client-x86_64.pkg.tar.zst
             '
           ls -la dist-release

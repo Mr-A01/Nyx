@@ -10,9 +10,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Tag must equal client/VERSION
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
           version=$(tr -d ' \n' < client/VERSION)
-          tag="${{ github.ref_name }}"
+          tag="$TAG"
           test "$tag" = "client-v$version" || { echo "tag $tag != client-v$version"; exit 1; }
           echo "releasing NYX Client $version"
   build:
@@ -43,6 +45,8 @@ jobs:
       - name: Publish GitHub Release (MHDLabs/Nyx only)
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           version=$(tr -d ' \n' < client/VERSION)
           cat > /tmp/notes.md <<EOF
@@ -54,8 +58,8 @@ jobs:
           Linux portable and Windows portable need WebKitGTK/WebView2 runtimes
           as documented in docs/client/.
           EOF
-          gh release create "${{ github.ref_name }}" dist-release/* \
-            --repo "${{ github.repository }}" \
+          gh release create "$TAG" dist-release/* \
+            --repo "$REPO" \
             --title "NYX Client v$version" --notes-file /tmp/notes.md
-          gh release view "${{ github.ref_name }}" --repo "${{ github.repository }}" \
+          gh release view "$TAG" --repo "$REPO" \
             --json assets --jq '.assets[].name' | sort

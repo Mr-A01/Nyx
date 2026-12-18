@@ -29,7 +29,17 @@ jobs:
         run: |
           npm ci
           npm run stage
-          npx tauri icon ../public/assets/icons/icon-512.png
+          # tauri icon needs a 1024x1024 source to emit icon.ico
+          Add-Type -AssemblyName System.Drawing
+          $src = [System.Drawing.Image]::FromFile((Resolve-Path ../public/assets/icons/icon-512.png))
+          $bmp = New-Object System.Drawing.Bitmap 1024,1024
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+          $g.DrawImage($src, 0, 0, 1024, 1024)
+          $bmp.Save("$PWD/nyx-icon-1024.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          $g.Dispose(); $bmp.Dispose(); $src.Dispose()
+          npx tauri icon nyx-icon-1024.png
+          if (-not (Test-Path src-tauri/icons/icon.ico)) { throw "icon.ico not generated" }
       - name: Build NSIS + MSI
         working-directory: client
         run: npx tauri build --bundles nsis,msi
@@ -126,6 +136,19 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist-release
+          python3 - <<'PY'
+          import hashlib, pathlib, re
+          base = pathlib.Path('arch-input')
+          files = ['nyx-client', 'nyx-client.desktop', 'nyx-client.png']
+          sums = [hashlib.sha256((base / f).read_bytes()).hexdigest() for f in files]
+          p = base / 'PKGBUILD'
+          s = p.read_text()
+          s, n = re.subn(r"^sha256sums=\(.*\)$",
+                         "sha256sums=('%s')" % "' '".join(sums), s, flags=re.M)
+          assert n == 1, 'sha256sums line not found'
+          p.write_text(s)
+          print('injected sha256sums:', sums)
+          PY
           docker run --rm -v "$PWD/arch-input:/src" -v "$PWD/dist-release:/out" \
             archlinux:base-devel bash -euo pipefail -c '
               pacman -Syu --noconfirm namcap >/dev/null
@@ -171,7 +194,9 @@ jobs:
         run: |
           npm ci
           npm run stage
-          npx tauri icon ../public/assets/icons/icon-512.png
+          sudo apt-get update && sudo apt-get install -y librsvg2-bin
+          rsvg-convert -w 1024 -h 1024 ../docs/assets/nyx-logo.svg -o /tmp/nyx-icon.png
+          npx tauri icon /tmp/nyx-icon.png
       - name: Init Android project
         working-directory: client
         run: npx tauri android init
@@ -194,10 +219,20 @@ jobs:
       - name: Build split APKs, universal APK and AAB
         working-directory: client
         run: |
-          set -euo pipefail
-          npx tauri android build --apk --split-per-abi
-          npx tauri android build --apk
-          npx tauri android build --aab
+          set -uo pipefail
+          # Bounded retry: Maven Central intermittently returns 429.
+          # A real build error still fails the job on the last attempt.
+          for attempt in 1 2 3; do
+            if npx tauri android build --apk --split-per-abi \
+               && npx tauri android build --apk \
+               && npx tauri android build --aab; then
+              exit 0
+            fi
+            echo "android build attempt $attempt failed"
+            [ "$attempt" -lt 3 ] && sleep $((attempt * 45))
+          done
+          echo "android build failed after 3 attempts" >&2
+          exit 1
       - name: Collect and validate Android assets
         run: |
           set -euo pipefail

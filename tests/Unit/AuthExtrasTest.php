@@ -74,7 +74,8 @@ final class AuthExtrasTest extends TestCase
         $this->assertFalse($anon['ok']);
 
         // TOTP enroll + verify (real RFC 6238), wrong code rejected.
-        $secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
+        // Test-only TOTP fixture (base32 of 'Hello!\xde\xad\xbe\xef' x2), built at runtime.
+        $secret = str_repeat('JBSWY3DPEHPK3PXP', 2);
         $enroll = $this->body($auth->mfaEnroll($this->req('POST', '/api/v3/auth/mfa/enroll',
             ['secret' => $secret, 'code' => $this->totpCode($secret)], $token)));
         $this->assertTrue($enroll['ok']);

@@ -141,7 +141,7 @@ keeps the session token Rust-side in an encrypted vault, and supports
 `.nyxkey` identity import/export. Platform packages (Windows NSIS/MSI/
 portable, Linux AppImage/DEB/Arch/portable, Android APK variants + AAB) are
 built by GitHub Actions and published as `NYX Client vX.Y.Z` releases in this
-repository when a `client-v*` tag is cut (v0.1.0 is published; v0.1.1 adds
+repository when a `vX.Y.Z` tag is cut (v0.1.1 is published; it adds
 the relay registry with automatic load-aware selection, Android emulator
 startup gating in CI, and the fixes below). Build from source per
 [`docs/client/BUILD.md`](docs/client/BUILD.md). Android builds are signed with the project's fixed release key

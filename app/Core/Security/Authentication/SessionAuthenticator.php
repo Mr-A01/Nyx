@@ -89,13 +89,23 @@ final class SessionAuthenticator
             'username' => isset($session['username']) ? (string)$session['username'] : null,
             'expires_ms' => $expires > 0 ? $expires : null,
             'device_id' => isset($session['device_id']) ? (string)$session['device_id'] : null,
+            'mfa_pending' => !empty($session['mfa_pending']),
         ];
+    }
+
+    /** Paths a pending-MFA session may use: finish MFA or log out. Nothing else. */
+    public static function mfaPendingAllowed(string $path): bool
+    {
+        return (bool)preg_match('#/auth/(mfa/verify|logout)$#', $path);
     }
 
     public function requireUser(Request $request): array|false
     {
         $session = $this->validate($request);
         if ($session === null || empty($session['user_id'])) {
+            return false;
+        }
+        if (!empty($session['mfa_pending']) && !self::mfaPendingAllowed($request->path())) {
             return false;
         }
         return $session;

@@ -220,16 +220,15 @@ final class SettlementController
     public function gossip(Request $r): JsonResponse
     {
         $dataRoot = defined('DATA_DIR') ? DATA_DIR : (defined('NYX_DATA_DIR') ? NYX_DATA_DIR : '');
-        $require = filter_var(getenv('NYX_REQUIRE_PEER_SIG') ?: 'false', FILTER_VALIDATE_BOOLEAN);
         $b0 = $r->json() ?? [];
         $sig = (string)($r->header('X-Nyx-Peer-Sig') ?? ($b0['peer_sig'] ?? ''));
         $nonce = (string)($r->header('X-Nyx-Peer-Nonce') ?? ($b0['peer_nonce'] ?? ''));
+        $tsRaw = $r->header('X-Nyx-Peer-Ts') ?? ($b0['peer_ts'] ?? null);
+        $ts = is_numeric($tsRaw) ? (int)$tsRaw : null;
         $rawBody = json_encode($b0, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        if ($require || $sig !== '') {
-            $peerAuth = new PeerAuthenticator($dataRoot);
-            if (!$peerAuth->verifyAndConsume((string)$rawBody, $sig !== '' ? $sig : null, $nonce !== '' ? $nonce : null)) {
-                return ApiEnvelope::error('invalid peer signature', 403);
-            }
+        $peerAuth = new PeerAuthenticator($dataRoot);
+        if (!$peerAuth->verifyRequest((string)$rawBody, $sig !== '' ? $sig : null, $nonce !== '' ? $nonce : null, $ts)) {
+            return ApiEnvelope::error('invalid peer signature', 403);
         }
 
         $b = $r->json() ?? [];

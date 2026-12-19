@@ -1,0 +1,9 @@
+dist/
+node_modules/
+src-tauri/target/
+core/target/
+src-tauri/gen/
+*.nyxkey
+src-tauri/icons/*.png
+src-tauri/icons/*.icns
+src-tauri/icons/*.ico

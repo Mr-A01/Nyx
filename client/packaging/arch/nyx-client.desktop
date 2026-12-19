@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=NYX
+Comment=NYX federated E2EE messenger client
+Exec=nyx-client
+Icon=nyx-client
+Categories=Network;Chat;
+Terminal=false

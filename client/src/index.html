@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>NYX</title>
+<link rel="stylesheet" href="./styles.css">
+<script src="./bridge.js"></script>
+</head>
+<body>
+<main id="app">
+  <header><img src="./assets/brand/nyx-logo.png" alt="" width="40" height="40"><h1>NYX</h1></header>
+  <p class="sub">Choose a relay server. NYX connects only to servers you add here.</p>
+
+  <section aria-label="Vault">
+    <h2>Vault</h2>
+    <p class="sub" id="vault-status">Checking vault…</p>
+    <form id="vault-form">
+      <label>Vault passphrase
+        <input id="vault-passphrase" type="password" autocomplete="current-password"
+               placeholder="At least 10 characters">
+      </label>
+      <div class="row">
+        <button type="submit" id="vault-submit">Unlock vault</button>
+        <button type="button" id="vault-lock" hidden>Lock</button>
+      </div>
+    </form>
+    <p class="sub">Session tokens and identity keys are stored only in this
+      encrypted vault (Argon2id + XChaCha20-Poly1305). There is no plaintext
+      fallback: a locked vault cannot sign in.</p>
+  </section>
+
+  <section aria-label="Automatic relay selection">
+    <h2>Automatic relay</h2>
+    <p class="sub" id="auto-relay-status">Checking registry cache…</p>
+  </section>
+
+  <section aria-label="Saved servers">
+    <h2>Servers</h2>
+    <div id="servers"></div>
+  </section>
+  <form id="add-form">
+    <label>Name (optional)
+      <input id="name" type="text" placeholder="My relay" autocomplete="off">
+    </label>
+    <label>Server address
+      <input id="url" type="url" placeholder="https://example.com/nyx" required autocomplete="off">
+    </label>
+    <label class="check"><input id="allow-private" type="checkbox">
+      This is a private/LAN server (allows http and private addresses)</label>
+    <div class="row">
+      <button type="submit" id="add-submit">Test &amp; add server</button>
+      <button type="button" id="edit-cancel" hidden>Cancel edit</button>
+    </div>
+  </form>
+
+  <section aria-label="Identity import and export">
+    <h2>Identity</h2>
+    <p class="sub" id="session-status"></p>
+    <form id="import-form">
+      <label>Import identity file (.nyxkey or .nyxid)
+        <input id="import-file" type="file" accept=".nyxkey,.nyxid,application/octet-stream">
+      </label>
+      <label>File passphrase
+        <input id="import-passphrase" type="password" autocomplete="off">
+      </label>
+      <button type="submit">Import into vault</button>
+    </form>
+    <form id="export-form">
+      <label>Export username (blank = signed-in account)
+        <input id="export-username" type="text" autocomplete="off">
+      </label>
+      <label>Export passphrase (.nyxkey)
+        <input id="export-passphrase" type="password" autocomplete="new-password"
+               placeholder="At least 10 characters">
+      </label>
+      <button type="submit">Export .nyxkey</button>
+    </form>
+    <p class="sub">.nyxkey carries your E2EE key. .nyxid carries identity
+      metadata only — importing it does not restore encrypted history.</p>
+  </section>
+
+  <p id="error" role="alert"></p>
+  <p id="status" role="status"></p>
+</main>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

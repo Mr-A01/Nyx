@@ -21,8 +21,9 @@ final class CryptoController
 
     private function uid(Request $r, array $b = []): string
     {
-        $u = AuthContext::userId($r, $b);
-        return $u !== '' ? $u : (string)($b['user_id'] ?? '');
+        // Session only — a body user_id must never select whose key is
+        // published/verified (that allowed unauthenticated key overwrite).
+        return AuthContext::userId($r, $b);
     }
 
     public function status(Request $r): JsonResponse
@@ -55,14 +56,15 @@ final class CryptoController
         $b = $r->json() ?? [];
         $uid = $this->uid($r, $b);
         if ($uid === '') return ApiEnvelope::error('unauthorized', 401);
-        $pub = (string)($b['public_key'] ?? $b['identity_key'] ?? '');
+        $pub = (string)($b['public_key'] ?? $b['ecdh_public_key'] ?? $b['identity_key'] ?? '');
         if ($pub === '') return ApiEnvelope::error('public_key required', 422);
         $deviceId = (string)($b['device_id'] ?? 'default');
         $prev = $this->store()->get("crypto/keys/{$uid}.json");
-        $prevPub = is_array($prev) ? (string)($prev['public_key'] ?? '') : '';
+        $prevPub = is_array($prev) ? (string)($prev['public_key'] ?? $prev['ecdh_public_key'] ?? '') : '';
         $rec = [
             'user_id' => $uid,
             'public_key' => $pub,
+            'ecdh_public_key' => $pub,
             'device_id' => $deviceId,
             'algo' => (string)($b['algo'] ?? 'ECDH-P256'),
             'updated_ms' => ApiEnvelope::nowMs(),
@@ -93,6 +95,7 @@ final class CryptoController
         $user = $this->store()->get("users/{$uid}.json");
         if (is_array($user)) {
             $user['public_key'] = $pub;
+            $user['ecdh_public_key'] = $pub;
             $user['key_fingerprint'] = $rec['fingerprint'];
             $this->store()->put("users/{$uid}.json", $user);
         }
@@ -112,15 +115,22 @@ final class CryptoController
         if (!is_array($rec)) {
             // fallback user public_key
             $u = $this->store()->get("users/{$uid}.json");
-            if (is_array($u) && !empty($u['public_key'])) {
+            $fallbackPub = is_array($u) ? (string)($u['public_key'] ?? $u['ecdh_public_key'] ?? '') : '';
+            if ($fallbackPub !== '') {
                 $rec = [
                     'user_id' => $uid,
-                    'public_key' => $u['public_key'],
-                    'fingerprint' => $this->fingerprint((string)$u['public_key']),
+                    'public_key' => $fallbackPub,
+                    'fingerprint' => $this->fingerprint($fallbackPub),
                 ];
             }
         }
         if (!is_array($rec)) return ApiEnvelope::error('key not found', 404);
+        // Canonical field is public_key; ecdh_public_key is a back-compat
+        // alias for clients that read that name. Always send both.
+        $pub = (string)($rec['public_key'] ?? $rec['ecdh_public_key'] ?? '');
+        if ($pub === '') return ApiEnvelope::error('key not found', 404);
+        $rec['public_key'] = $pub;
+        $rec['ecdh_public_key'] = $pub;
         return ApiEnvelope::ok($rec);
     }
 

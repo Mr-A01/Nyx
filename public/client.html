@@ -1712,7 +1712,7 @@ try {
   const arr = A.D.messages[sid] || [];
   for (let i = 0; i < arr.length; i++) {
     const mm = arr[i];
-    if (mm && mm.ciphertext && String(mm.ciphertext).startsWith('e2ee1:')||String(mm.ciphertext).startsWith('e2ee2:')) {
+    if (mm && mm.ciphertext && (String(mm.ciphertext).startsWith('e2ee1:')||String(mm.ciphertext).startsWith('e2ee2:')||String(mm.ciphertext).startsWith('e2ee3:'))) {
       try {
         const pt = await E2EE.decrypt(sid, mm.ciphertext, mm.text || '');
         if (pt) { mm.text = pt; mm.e2ee = true; }
@@ -2061,26 +2061,34 @@ async function nyxDecryptMessagesNewestFirst(cid){
 }
 
 
-/* nyx-safety-number + attachment seal + simple ratchet */
+/* nyx-e2ee: WebCrypto ECDH P-256 + AES-256-GCM (the actual scheme; no
+   libsodium/X25519/Ed25519/XChaCha/ratchet is used for sending).
+   Wire formats: e2ee2: static-ECDH DM, e2ee3: per-message group key with
+   |sk:/|wk: wraps. e2ee1:local: and the old public-derivable "ratchet"
+   ciphertexts are decrypt-only legacy; they are never sent again. */
 const NyxSafety = {
   async numberForPeer(peerId) {
     try {
-      await E2EE.ensureIdentity();
-      const me = String(HttpDriver.username || ACCOUNT_ID || '').toLowerCase();
-      const d = await HttpDriver.req('GET', '/api/v3/keys/ecdh?user_id=' + encodeURIComponent(peerId));
-      const raw = d && (d.ecdh_public_key || (d.data && d.data.ecdh_public_key));
-      if (!raw) return null;
-      const a = [me, String(peerId).toLowerCase()].sort();
-      const material = a[0] + '|' + a[1] + '|' + (typeof raw === 'string' ? raw : JSON.stringify(raw));
-      const dig = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(material));
-      const hex = Array.from(new Uint8Array(dig)).map(b => b.toString(16).padStart(2, '0')).join('');
-      return hex.match(/.{1,4}/g).slice(0, 12).join(' ');
+      const id = await E2EE.ensureIdentity();
+      if (!id || !id.publicJwk) return null;
+      const peerJwk = await E2EE._fetchPeerJwk(peerId);
+      if (!peerJwk) return null;
+      const pin = await E2EE._checkPin(peerId, peerJwk, false);
+      return {
+        number: await E2EE.safetyNumberFromJwks(id.publicJwk, peerJwk),
+        peerFingerprint: await E2EE.fingerprint(peerJwk),
+        ownFingerprint: await E2EE.fingerprint(id.publicJwk),
+        pinChanged: !!(pin && pin.changed),
+        oldFingerprint: (pin && pin.oldFingerprint) || null,
+      };
     } catch (e) { return null; }
   }
 };
 const NyxAttachCrypto = {
   async sealBlob(blob) {
-    if (!window.crypto?.subtle) return { blob, meta: null };
+    // Fail closed: callers that intended sealing must never fall back to
+    // uploading the plaintext blob.
+    if (!window.crypto?.subtle) throw new Error('WebCrypto unavailable; cannot seal attachment');
     const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const buf = await blob.arrayBuffer();
@@ -2098,31 +2106,46 @@ const NyxAttachCrypto = {
     };
   },
   async openBlob(arrayBuffer, meta) {
-    if (!meta || !meta.key || !meta.iv) return arrayBuffer;
-    const keyBytes = Uint8Array.from(atob(meta.key), c => c.charCodeAt(0));
+    if (!meta || !meta.iv || (!meta.key && !meta.wraps)) throw new Error('missing e2ee_file_meta; cannot decrypt attachment');
+    // v1 meta carried the raw file key (relay-visible); v2 meta carries
+    // per-recipient ECDH wraps of the key and no raw key. Both open here.
+    const keyBytes = meta.key
+      ? Uint8Array.from(atob(meta.key), c => c.charCodeAt(0))
+      : await E2EE.unwrapRawKey(meta);
     const iv = Uint8Array.from(atob(meta.iv), c => c.charCodeAt(0));
     const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['decrypt']);
     return crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, arrayBuffer);
-  }
-};
-const NyxRatchet = {
-  // Simple chain ratchet per DM: advances after each send/receive for forward secrecy of future messages
-  _stateKey(cid) { return 'nyx.ratchet.v1.' + String(cid); },
-  async nextKey(cid, direction) {
-    const k = this._stateKey(cid);
-    let st = null;
-    try { st = JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) {}
-    if (!st) st = { send_n: 0, recv_n: 0, root: null };
-    const base = await E2EE._aesFromPeer(cid);
-    if (!base) return null;
-    const n = direction === 'send' ? (st.send_n++) : (st.recv_n++);
-    const material = new TextEncoder().encode('nyx-ratchet|' + cid + '|' + direction + '|' + n);
-    const bits = await crypto.subtle.exportKey('raw', base).catch(() => null);
-    // non-extractable keys: derive via HKDF-like digest of counter + peer secret seal
-    const dig = await crypto.subtle.digest('SHA-256', material);
-    const key = await crypto.subtle.importKey('raw', dig, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
-    try { localStorage.setItem(k, JSON.stringify(st)); } catch (e) {}
-    return { key, n };
+  },
+  // Registry so rendered media/download elements can find the file meta
+  // without embedding the raw file key in DOM attributes.
+  _byKey: Object.create(null),
+  _urlCache: Object.create(null),
+  _regKey(a, src) { return String((a && (a.id || a.serverId)) || src || ''); },
+  register(a, src) {
+    const meta = a && (a.e2ee_file_meta || a.e2eeFileMeta);
+    if (!meta || (!meta.key && !meta.wraps)) return null;
+    const k = this._regKey(a, src);
+    if (!k) return null;
+    this._byKey[k] = { meta, src: src || '', type: (a && (a.type || a.mime)) || 'application/octet-stream', name: (a && a.name) || 'file' };
+    return k;
+  },
+  async decryptedObjectUrl(regKey) {
+    const ent = this._byKey[String(regKey || '')];
+    if (!ent || !ent.src) throw new Error('encrypted attachment unavailable');
+    const cacheKey = String(regKey);
+    if (this._urlCache[cacheKey]) return this._urlCache[cacheKey];
+    const p = (async () => {
+      const headers = {};
+      try { if (typeof HttpDriver !== 'undefined' && HttpDriver.token) headers['Authorization'] = 'Bearer ' + HttpDriver.token; } catch (e) {}
+      const res = await fetch(ent.src, { headers, credentials: 'omit', mode: 'cors' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const buf = await res.arrayBuffer();
+      const pt = await this.openBlob(buf, ent.meta);
+      return URL.createObjectURL(new Blob([pt], { type: ent.type }));
+    })();
+    this._urlCache[cacheKey] = p;
+    p.catch(() => { delete this._urlCache[cacheKey]; });
+    return p;
   }
 };
 
@@ -2131,6 +2154,10 @@ enabled: true,
 _lsKey() {
   const u = (typeof HttpDriver !== 'undefined' && HttpDriver.username) || (typeof ACCOUNT_ID !== 'undefined' ? ACCOUNT_ID : 'anon');
   return 'nyx.e2ee.ecdh.v2.' + String(u).toLowerCase();
+},
+_username() {
+  const u = (typeof HttpDriver !== 'undefined' && HttpDriver.username) || (typeof ACCOUNT_ID !== 'undefined' ? ACCOUNT_ID : '');
+  return String(u || '').toLowerCase();
 },
 _b64(buf) {
   const u8 = buf instanceof ArrayBuffer ? new Uint8Array(buf) : new Uint8Array(buf);
@@ -2143,72 +2170,220 @@ _fromB64(s) {
   for (let i = 0; i < raw.length; i++) u8[i] = raw.charCodeAt(i);
   return u8;
 },
+async _sha256Hex(str) {
+  const dig = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+  return Array.from(new Uint8Array(dig)).map(b => b.toString(16).padStart(2, '0')).join('');
+},
+_groupHex(hex, size) { return (hex.match(new RegExp('.{1,' + (size || 8) + '}', 'g')) || []).join(' '); },
+// Fingerprint of a real P-256 public JWK: SHA-256 over "x.y".
+async fingerprint(jwk) {
+  if (!jwk || !jwk.x || !jwk.y) return null;
+  return this._groupHex(await this._sha256Hex(String(jwk.x) + '.' + String(jwk.y)), 8);
+},
+// Safety number from both real public keys, sorted. Matches
+// client/core/src/bundle.rs safety_number() exactly.
+async safetyNumberFromJwks(a, b) {
+  if (!a || !b || !a.x || !a.y || !b.x || !b.y) return null;
+  const coords = [String(a.x) + '.' + String(a.y), String(b.x) + '.' + String(b.y)].sort();
+  return this._groupHex(await this._sha256Hex('nyx-safety-v1|' + coords[0] + '|' + coords[1]), 8);
+},
+// Server returns `public_key`; older relays used `ecdh_public_key`. Accept both.
+_rawPeerKey(d) {
+  if (!d || typeof d !== 'object') return null;
+  return d.public_key || d.ecdh_public_key ||
+    (d.data && (d.data.public_key || d.data.ecdh_public_key)) || null;
+},
+_jwkFromRaw(raw) {
+  if (!raw) return null;
+  try {
+    const jwk = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!jwk || jwk.kty !== 'EC' || jwk.crv !== 'P-256' || !jwk.x || !jwk.y) return null;
+    return jwk;
+  } catch (e) { return null; }
+},
+_peerJwkCache: Object.create(null),
+async _fetchPeerJwk(peerId, useCache) {
+  const pid = String(peerId || '');
+  if (!pid) return null;
+  if (useCache) {
+    const hit = this._peerJwkCache[pid.toLowerCase()];
+    if (hit && (Date.now() - hit.ts) < 60000) return hit.jwk;
+  }
+  try {
+    const d = await HttpDriver.req('GET', '/api/v3/keys/ecdh?user_id=' + encodeURIComponent(pid));
+    const jwk = this._jwkFromRaw(this._rawPeerKey(d));
+    if (jwk) this._peerJwkCache[pid.toLowerCase()] = { jwk, ts: Date.now() };
+    return jwk;
+  } catch (e) { return null; }
+},
+// Trust-on-first-use pinning per peer id. A changed key blocks sending
+// until the user explicitly accepts the new fingerprint.
+async _checkPin(peerId, jwk, forSend) {
+  const pid = String(peerId || '').toLowerCase();
+  if (!pid || !jwk) return { ok: true, changed: false };
+  const fp = await this.fingerprint(jwk);
+  const key = 'nyx.e2ee.pin.v1.' + pid;
+  let pin = null;
+  try { pin = JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) {}
+  if (!pin || !pin.x || !pin.y) {
+    try { localStorage.setItem(key, JSON.stringify({ x: jwk.x, y: jwk.y, fingerprint: fp, firstSeen: Date.now() })); } catch (e) {}
+    return { ok: true, changed: false, fingerprint: fp };
+  }
+  if (pin.x === jwk.x && pin.y === jwk.y) return { ok: true, changed: false, fingerprint: fp };
+  const oldFp = pin.fingerprint || await this.fingerprint(pin);
+  if (!forSend) {
+    console.warn('[NYX] peer key changed for', pid, oldFp, '->', fp);
+    return { ok: true, changed: true, fingerprint: fp, oldFingerprint: oldFp };
+  }
+  let accept = false;
+  try {
+    accept = window.confirm(
+      'Security warning: the encryption key for "' + pid + '" has changed.\n\n' +
+      'Previously pinned fingerprint:\n' + oldFp + '\n\n' +
+      'New fingerprint:\n' + fp + '\n\n' +
+      'This can happen if they reinstalled or switched devices, but it can also mean the relay is substituting keys. ' +
+      'Verify the safety number out-of-band before trusting the new key.\n\n' +
+      'Accept the new key and continue sending?');
+  } catch (e) { accept = false; }
+  if (!accept) return { ok: false, changed: true, fingerprint: fp, oldFingerprint: oldFp };
+  try { localStorage.setItem(key, JSON.stringify({ x: jwk.x, y: jwk.y, fingerprint: fp, firstSeen: pin.firstSeen || Date.now(), acceptedAt: Date.now() })); } catch (e) {}
+  this._aesCache = Object.create(null);
+  return { ok: true, changed: true, fingerprint: fp, oldFingerprint: oldFp };
+},
+_unpublishedKey() { return 'nyx.e2ee.unpublished.' + this._username(); },
+_publishing: false,
+async _publish(publicJwk) {
+  const me = this._username();
+  if (!publicJwk || !me || me === 'anon' || me === 'u-me' ||
+      typeof HttpDriver === 'undefined' || !HttpDriver.token) {
+    try { localStorage.setItem(this._unpublishedKey(), '1'); } catch (e) {}
+    return false;
+  }
+  if (this._publishing) return false;
+  this._publishing = true;
+  try {
+    await HttpDriver.req('PUT', '/api/v3/keys/ecdh', {
+      public_key: JSON.stringify(publicJwk),
+      algorithm: 'P-256',
+      device_id: 'web',
+      user_id: me,
+      username: me,
+    });
+    try { localStorage.removeItem(this._unpublishedKey()); } catch (e) {}
+    return true;
+  } catch (e) {
+    console.warn('ecdh publish', e);
+    // Remember to retry on a later login/ensure instead of publishing once.
+    try { localStorage.setItem(this._unpublishedKey(), '1'); } catch (e2) {}
+    return false;
+  } finally { this._publishing = false; }
+},
+async _maybePublish(publicJwk) {
+  let flag = null;
+  try { flag = localStorage.getItem(this._unpublishedKey()); } catch (e) {}
+  if (flag) await this._publish(publicJwk);
+},
+_identityPromise: null,
+_identityFor: null,
+_declinedFor: null,
 async ensureIdentity() {
   if (!window.crypto?.subtle) return null;
   const k = this._lsKey();
+  if (this._identityPromise && this._identityFor === k) {
+    const id = await this._identityPromise;
+    if (id && id.publicJwk) this._maybePublish(id.publicJwk).catch(() => {});
+    return id;
+  }
+  this._identityFor = k;
+  this._identityPromise = this._ensureIdentity().catch(e => {
+    if (this._identityFor === k) this._identityPromise = null;
+    throw e;
+  });
+  return this._identityPromise;
+},
+async _ensureIdentity() {
+  const k = this._lsKey();
   let stored = null;
-  try { stored = JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) {}
+  let storedRaw = null;
+  try { storedRaw = localStorage.getItem(k); stored = JSON.parse(storedRaw || 'null'); } catch (e) {}
   if (stored && stored.publicKey && stored.privateKey) {
     try {
       const pub = await crypto.subtle.importKey('jwk', stored.publicKey, { name: 'ECDH', namedCurve: 'P-256' }, true, []);
       const priv = await crypto.subtle.importKey('jwk', stored.privateKey, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits', 'deriveKey']);
-      return { publicKey: pub, privateKey: priv, publicJwk: stored.publicKey };
+      const id = { publicKey: pub, privateKey: priv, publicJwk: stored.publicKey };
+      this._maybePublish(stored.publicKey).catch(() => {});
+      return id;
     } catch (e) { stored = null; }
+  }
+  if (this._declinedFor === k) return null;
+  // Warn before generating a replacement key that would overwrite an
+  // existing published key (new device / cleared or corrupt storage):
+  // history encrypted to the old key may become undecryptable.
+  const me = this._username();
+  let existingReason = null;
+  if (storedRaw) existingReason = 'a stored identity key exists on this device but could not be loaded';
+  if (!existingReason && me && me !== 'anon' && me !== 'u-me' &&
+      typeof HttpDriver !== 'undefined' && HttpDriver.token) {
+    const serverJwk = await this._fetchPeerJwk(me);
+    if (serverJwk) existingReason = 'a different encryption key is already published for your account (another device or browser)';
+  }
+  if (existingReason) {
+    let accept = false;
+    try {
+      accept = window.confirm(
+        'Generate a new encryption identity?\n\n' +
+        'Warning: ' + existingReason + '. Generating a new key will overwrite the published key, ' +
+        'and messages encrypted to the old key may become permanently undecryptable on this device.\n\n' +
+        'If you exported a .nyxkey backup from the old device, import that instead of generating a new key.\n\n' +
+        'Generate and publish a new key anyway?');
+    } catch (e) { accept = false; }
+    if (!accept) { this._declinedFor = k; return null; }
   }
   const pair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits', 'deriveKey']);
   const publicJwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
   const privateJwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
   try { localStorage.setItem(k, JSON.stringify({ publicKey: publicJwk, privateKey: privateJwk, alg: 'P-256', created: Date.now() })); } catch (e) {}
-  // Publish public key to relay (server only stores public material)
-  try {
-    if (typeof HttpDriver !== 'undefined' && HttpDriver.token) {
-      await HttpDriver.req('PUT', '/api/v3/keys/ecdh', {
-        public_key: JSON.stringify(publicJwk),
-        algorithm: 'P-256',
-        device_id: 'web',
-        user_id: String(HttpDriver.username || ACCOUNT_ID || '').toLowerCase(),
-        username: String(HttpDriver.username || ACCOUNT_ID || '').toLowerCase(),
-      });
-    }
-  } catch (e) { console.warn('ecdh publish', e); }
+  await this._publish(publicJwk);
   return { publicKey: pair.publicKey, privateKey: pair.privateKey, publicJwk };
 },
-async _peerPublic(convId) {
-  // Resolve other party from DM conversation members
+async _peerInfo(convId) {
   let peerId = null;
   try {
     const conv = (typeof A !== 'undefined' && A.conv) ? A.conv(convId) : null;
-    const me = (typeof HttpDriver !== 'undefined' && HttpDriver.username) || (typeof ACCOUNT_ID !== 'undefined' ? ACCOUNT_ID : '');
+    const me = this._username();
     const members = (conv && (conv.memberIds || conv.member_ids)) || [];
-    peerId = members.find(m => m && String(m).toLowerCase() !== String(me).toLowerCase()) || null;
+    peerId = members.find(m => m && String(m).toLowerCase() !== me) || null;
     if (!peerId && conv && conv.peer) peerId = conv.peer;
   } catch (e) {}
   if (!peerId) return null;
+  const jwk = await this._fetchPeerJwk(peerId);
+  if (!jwk) return { peerId, jwk: null, publicKey: null };
   try {
-    const d = await HttpDriver.req('GET', '/api/v3/keys/ecdh?user_id=' + encodeURIComponent(peerId));
-    const raw = d && (d.ecdh_public_key || (d.data && d.data.ecdh_public_key));
-    if (!raw) return null;
-    const jwk = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    return await crypto.subtle.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, true, []);
-  } catch (e) { return null; }
+    const publicKey = await crypto.subtle.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, true, []);
+    return { peerId, jwk, publicKey };
+  } catch (e) { return { peerId, jwk: null, publicKey: null }; }
+},
+async _peerPublic(convId) {
+  const info = await this._peerInfo(convId);
+  return (info && info.publicKey) || null;
 },
 /*nyx-aes-cache*/
 _aesCache: Object.create(null),
-async _aesFromPeer(convId) {
-  const keyId = String(convId || '');
-  if (this._aesCache[keyId]) return this._aesCache[keyId];
+async _aesFromPeer(convId, forSend) {
   const id = await this.ensureIdentity();
   if (!id) return null;
-  let peerPub = null;
-  try { peerPub = await this._peerPublic(convId); } catch (e) {}
-  let key;
-  if (!peerPub) {
-    // SECURITY: never derive a key from convId alone (server could do the same)
-    return null;
-  } else {
-    key = await crypto.subtle.deriveKey({ name: 'ECDH', public: peerPub }, id.privateKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  const info = await this._peerInfo(convId);
+  if (!info || !info.publicKey || !info.jwk) return null;
+  const pin = await this._checkPin(info.peerId, info.jwk, !!forSend);
+  if (!pin.ok) {
+    const err = new Error('peer_key_changed_unconfirmed');
+    err.code = 'peer_key_changed_unconfirmed';
+    throw err;
   }
-  this._aesCache[keyId] = key;
+  const cacheKey = String(convId || '') + '|' + info.jwk.x + '.' + info.jwk.y;
+  if (this._aesCache[cacheKey]) return this._aesCache[cacheKey];
+  const key = await crypto.subtle.deriveKey({ name: 'ECDH', public: info.publicKey }, id.privateKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  this._aesCache[cacheKey] = key;
   return key;
 },
 async contentHash(obj) {
@@ -2229,37 +2404,33 @@ async contentHash(obj) {
   const dig = await crypto.subtle.digest('SHA-256', data);
   return Array.from(new Uint8Array(dig)).map(b => b.toString(16).padStart(2, '0')).join('');
 },
+_isPublicConv(convId) {
+  try {
+    const conv = (typeof A !== 'undefined' && A.conv) ? A.conv(convId) : null;
+    return !!(conv && (conv.isPublic || conv.is_public || conv.public)) &&
+      !String(convId).startsWith('dm_') && !String(convId).startsWith('dm:');
+  } catch (e) { return false; }
+},
 async encrypt(convId, text) {
   if (!this.enabled || !text || !window.crypto?.subtle) return { plaintext: text, ciphertext: null };
   try {
-    // Public channels/groups: plaintext + integrity hash only (no E2EE)
-    try {
-      const conv = (typeof A !== 'undefined' && A.conv) ? A.conv(convId) : null;
-      const isPub = !!(conv && (conv.isPublic || conv.is_public || conv.public));
-      if (isPub && !(String(convId).startsWith('dm_'))) {
-        return { plaintext: text, ciphertext: null, public: true };
-      }
-    } catch (ePub) {}
-    await this.ensureIdentity();
-    // DMs: ECDH-derived AES. Private groups: random AES key (e2ee3)
+    // Public channels/groups: plaintext by design (no E2EE claim).
+    if (this._isPublicConv(convId)) {
+      return { plaintext: text, ciphertext: null, public: true };
+    }
+    const idSelf = await this.ensureIdentity();
+    if (!idSelf) return { plaintext: null, ciphertext: null, error: 'identity_unavailable' };
     const isDm = String(convId).startsWith('dm_') || String(convId).startsWith('dm:');
     let key = null;
     let mode = 'e2ee2';
+    let missingMembers = [];
     if (isDm) {
-      key = await this._aesFromPeer(convId);
-      try {
-        if (typeof NyxRatchet !== 'undefined') {
-          const rk = await NyxRatchet.nextKey(convId, 'send');
-          if (rk && rk.key) key = rk.key;
-        }
-      } catch (eR) {}
-      if (!key) {
-        const local = await this.encryptLocal(convId, text);
-        if (local && local.ciphertext) return { plaintext: null, ciphertext: local.ciphertext };
-        return { plaintext: null, ciphertext: null, error: 'peer_key_missing' };
-      }
+      // Static ECDH only. No sender-local fallback: if the peer has no
+      // published key the send fails closed instead of producing
+      // ciphertext only the sender could read.
+      key = await this._aesFromPeer(convId, true);
+      if (!key) return { plaintext: null, ciphertext: null, error: 'peer_key_missing' };
     } else {
-      // Group/channel: ephemeral message key (server cannot derive)
       key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
       mode = 'e2ee3';
     }
@@ -2268,50 +2439,150 @@ async encrypt(convId, text) {
     const buf = new Uint8Array(iv.byteLength + ct.byteLength);
     buf.set(iv, 0); buf.set(new Uint8Array(ct), iv.byteLength);
     let ciphertext = mode + ':' + this._b64(buf);
-    // For groups, also store the raw key sealed under this device's local identity so sender can re-read
     if (mode === 'e2ee3') {
-      try {
-        const raw = await crypto.subtle.exportKey('raw', key);
-        const sealed = await this.encryptLocal(convId, this._b64(raw));
-        if (sealed && sealed.ciphertext) {
-          ciphertext = ciphertext + '|sk:' + sealed.ciphertext;
+      const raw = await crypto.subtle.exportKey('raw', key);
+      const sealed = await this.encryptLocal(convId, this._b64(raw));
+      if (sealed && sealed.ciphertext) {
+        ciphertext = ciphertext + '|sk:' + sealed.ciphertext;
+      }
+      // Wrap the message key for each member with a published ECDH key.
+      const conv = (typeof A !== 'undefined' && A.conv) ? A.conv(convId) : null;
+      const members = ((conv && (conv.memberIds || conv.member_ids)) || []).map(String).map(s => s.toLowerCase()).filter(Boolean);
+      if (!members.length) {
+        // Membership unknown locally: a self-only wrap would be presented
+        // as group E2EE nobody else can read. Fail closed.
+        return { plaintext: null, ciphertext: null, error: 'group_members_unknown' };
+      }
+      const me = this._username();
+      const others = members.filter(m => m !== me);
+      const MAX_WRAPS = 200;
+      if (others.length > MAX_WRAPS) {
+        return { plaintext: null, ciphertext: null, error: 'group_too_large_for_e2ee' };
+      }
+      const wraps = [];
+      let recipientWraps = 0;
+      const wrapFor = async (mid, jwk) => {
+        const peerPub = await crypto.subtle.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, true, []);
+        const wrapKey = await crypto.subtle.deriveKey({ name: 'ECDH', public: peerPub }, idSelf.privateKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
+        const ivw = crypto.getRandomValues(new Uint8Array(12));
+        const ctw = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: ivw }, wrapKey, raw);
+        const bufw = new Uint8Array(12 + ctw.byteLength); bufw.set(ivw, 0); bufw.set(new Uint8Array(ctw), 12);
+        wraps.push(mid + ':' + this._b64(bufw));
+      };
+      for (const mid of members) {
+        if (mid === me) {
+          try { await wrapFor(mid, idSelf.publicJwk); } catch (e) {}
+          continue;
         }
-        // Wrap message key for each member that has a published ECDH public key
-        try {
-          const conv = (typeof A !== 'undefined' && A.conv) ? A.conv(convId) : null;
-          const members = ((conv && (conv.memberIds || conv.member_ids)) || []).map(String).map(s => s.toLowerCase()).filter(Boolean);
-          const idSelf = await this.ensureIdentity();
-          const wraps = [];
-          for (const mid of members.slice(0, 40)) {
-            try {
-              const d = await HttpDriver.req('GET', '/api/v3/keys/ecdh?user_id=' + encodeURIComponent(mid));
-              const rawPk = d && (d.ecdh_public_key || (d.data && d.data.ecdh_public_key));
-              if (!rawPk || !idSelf) continue;
-              const jwk = typeof rawPk === 'string' ? JSON.parse(rawPk) : rawPk;
-              const peerPub = await crypto.subtle.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, true, []);
-              const wrapKey = await crypto.subtle.deriveKey({ name: 'ECDH', public: peerPub }, idSelf.privateKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
-              const ivw = crypto.getRandomValues(new Uint8Array(12));
-              const ctw = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: ivw }, wrapKey, raw);
-              const bufw = new Uint8Array(12 + ctw.byteLength); bufw.set(ivw, 0); bufw.set(new Uint8Array(ctw), 12);
-              wraps.push(mid + ':' + this._b64(bufw));
-            } catch (ew) {}
-          }
-          if (wraps.length) ciphertext = ciphertext + '|wk:' + wraps.join(',');
-        } catch (eW) {}
-        try {
-          const cacheKey = 'nyx.e2ee.msgkeys.' + String(convId);
-          const arr = JSON.parse(sessionStorage.getItem(cacheKey) || '[]');
-          arr.push({ t: Date.now(), k: this._b64(raw) });
-          sessionStorage.setItem(cacheKey, JSON.stringify(arr.slice(-50)));
-        } catch (e0) {}
-      } catch (e1) {}
+        const jwk = await this._fetchPeerJwk(mid);
+        if (!jwk) { missingMembers.push(mid); continue; }
+        const pin = await this._checkPin(mid, jwk, true);
+        if (!pin.ok) return { plaintext: null, ciphertext: null, error: 'peer_key_changed_unconfirmed' };
+        try { await wrapFor(mid, jwk); recipientWraps++; } catch (e) { missingMembers.push(mid); }
+      }
+      if (!members.includes(me)) {
+        try { await wrapFor(me, idSelf.publicJwk); } catch (e) {}
+      }
+      if (others.length && recipientWraps === 0) {
+        // Nobody else could decrypt this; fail closed rather than send
+        // sender-only ciphertext presented as group E2EE.
+        return { plaintext: null, ciphertext: null, error: 'no_recipient_keys' };
+      }
+      if (wraps.length) ciphertext = ciphertext + '|wk:' + wraps.join(',');
+      try {
+        const cacheKey = 'nyx.e2ee.msgkeys.' + String(convId);
+        const arr = JSON.parse(sessionStorage.getItem(cacheKey) || '[]');
+        arr.push({ t: Date.now(), k: this._b64(raw) });
+        sessionStorage.setItem(cacheKey, JSON.stringify(arr.slice(-50)));
+      } catch (e0) {}
     }
-    return { plaintext: null, ciphertext };
+    return { plaintext: null, ciphertext, missing: missingMembers };
   } catch (e) {
     console.warn('e2ee encrypt', e);
-    // Fail closed: never return plaintext for transport
-    return { plaintext: null, ciphertext: null, error: String(e && e.message || e) };
+    // Fail closed: never return plaintext for transport.
+    return { plaintext: null, ciphertext: null, error: String((e && (e.code || e.message)) || e) };
   }
+},
+// Wrap a raw per-file key for every conversation recipient (same ECDH
+// wrap construction as e2ee3 |wk:), so e2ee_file_meta v2 never carries
+// the raw key to the relay. Returns { wraps: {uid: b64(iv|ct)}, missing }.
+async wrapRawKey(convId, raw) {
+  const idSelf = await this.ensureIdentity();
+  if (!idSelf) throw new Error('identity_unavailable');
+  const me = this._username();
+  const isDm = String(convId).startsWith('dm_') || String(convId).startsWith('dm:');
+  const recipients = [];
+  const missing = [];
+  if (isDm) {
+    const info = await this._peerInfo(convId);
+    if (!info || !info.jwk) throw new Error('peer_key_missing');
+    const pin = await this._checkPin(info.peerId, info.jwk, true);
+    if (!pin.ok) throw new Error('peer_key_changed_unconfirmed');
+    recipients.push([String(info.peerId).toLowerCase(), info.jwk]);
+  } else {
+    const conv = (typeof A !== 'undefined' && A.conv) ? A.conv(convId) : null;
+    const members = ((conv && (conv.memberIds || conv.member_ids)) || []).map(String).map(s => s.toLowerCase()).filter(Boolean);
+    if (!members.length) throw new Error('group_members_unknown');
+    if (members.length > 200) throw new Error('group_too_large_for_e2ee');
+    for (const mid of members) {
+      if (mid === me) continue;
+      const jwk = await this._fetchPeerJwk(mid);
+      if (!jwk) { missing.push(mid); continue; }
+      const pin = await this._checkPin(mid, jwk, true);
+      if (!pin.ok) throw new Error('peer_key_changed_unconfirmed');
+      recipients.push([mid, jwk]);
+    }
+    if (members.some(m => m !== me) && !recipients.length) throw new Error('no_recipient_keys');
+  }
+  recipients.push([me, idSelf.publicJwk]);
+  const wraps = {};
+  for (const [uid, jwk] of recipients) {
+    try {
+      const peerPub = await crypto.subtle.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, true, []);
+      const wrapKey = await crypto.subtle.deriveKey({ name: 'ECDH', public: peerPub }, idSelf.privateKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
+      const ivw = crypto.getRandomValues(new Uint8Array(12));
+      const ctw = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: ivw }, wrapKey, raw);
+      const bufw = new Uint8Array(12 + ctw.byteLength); bufw.set(ivw, 0); bufw.set(new Uint8Array(ctw), 12);
+      wraps[uid] = this._b64(bufw);
+    } catch (e) { if (uid !== me) missing.push(uid); }
+  }
+  return { wraps, missing };
+},
+// Inverse of wrapRawKey for e2ee_file_meta v2. The sender named in meta
+// is only a hint for which key to derive with; a spoofed sender fails
+// the AES-GCM tag check.
+async unwrapRawKey(meta) {
+  const me = this._username();
+  const blob = meta && meta.wraps && meta.wraps[me];
+  if (!blob) throw new Error('no file-key wrap for this account');
+  const idSelf = await this.ensureIdentity();
+  if (!idSelf) throw new Error('identity_unavailable');
+  const sender = String(meta.sender || '').toLowerCase();
+  if (!sender) throw new Error('file-key wrap has no sender');
+  const jwk = sender === me ? idSelf.publicJwk : await this._fetchPeerJwk(sender, true);
+  if (!jwk) throw new Error('sender key unavailable');
+  if (sender !== me) await this._checkPin(sender, jwk, false);
+  const peerPub = await crypto.subtle.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, true, []);
+  const wrapKey = await crypto.subtle.deriveKey({ name: 'ECDH', public: peerPub }, idSelf.privateKey, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  const bufw = this._fromB64(blob);
+  const raw = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bufw.slice(0, 12) }, wrapKey, bufw.slice(12));
+  return new Uint8Array(raw);
+},
+// Decrypt-only legacy: messages sent by the old client under the
+// public-derivable counter key (same e2ee2: prefix, indistinguishable
+// on the wire). Trial-decrypt a bounded counter range after the real
+// ECDH key fails. This path must never be used for sending.
+async _tryLegacyCounterDecrypt(convId, iv, data) {
+  for (let n = 0; n < 512; n++) {
+    try {
+      const material = new TextEncoder().encode('nyx-ratchet|' + convId + '|send|' + n);
+      const dig = await crypto.subtle.digest('SHA-256', material);
+      const key = await crypto.subtle.importKey('raw', dig, { name: 'AES-GCM' }, false, ['decrypt']);
+      const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, data);
+      return new TextDecoder().decode(pt);
+    } catch (e) {}
+  }
+  return null;
 },
 async decrypt(convId, ciphertext, fallbackPlain) {
   if (!ciphertext || typeof ciphertext !== 'string') return fallbackPlain || '';
@@ -2334,7 +2605,6 @@ async decrypt(convId, ciphertext, fallbackPlain) {
     main = parts[0];
     sealedKeyPart = parts[1] || null;
   }
-  // wk may have been after sk in some encodings
   if (sealedKeyPart && sealedKeyPart.includes('|wk:')) {
     const p = sealedKeyPart.split('|wk:');
     sealedKeyPart = p[0];
@@ -2348,7 +2618,6 @@ async decrypt(convId, ciphertext, fallbackPlain) {
     const data = buf.slice(12);
     let key = null;
     if (main.startsWith('e2ee3:')) {
-      // recover ephemeral key from sealed local part or session cache
       if (sealedKeyPart) {
         try {
           const rawB64 = await this.decryptLocal(convId, sealedKeyPart.startsWith('e2ee') ? sealedKeyPart : ('e2ee1:local:' + sealedKeyPart));
@@ -2360,24 +2629,30 @@ async decrypt(convId, ciphertext, fallbackPlain) {
       }
       if (!key && wrapParts && wrapParts.length) {
         try {
-          const me = String((typeof HttpDriver !== 'undefined' && HttpDriver.username) || (typeof ACCOUNT_ID !== 'undefined' ? ACCOUNT_ID : '')).toLowerCase();
+          const me = this._username();
           const idSelf = await this.ensureIdentity();
-          for (const w of wrapParts) {
+          const conv = (typeof A !== 'undefined' && A.conv) ? A.conv(convId) : null;
+          const members = ((conv && (conv.memberIds || conv.member_ids)) || []).map(String).map(s => s.toLowerCase());
+          // Sender is not named in the format; try every member (and self,
+          // for our own wraps) as the putative sender. AES-GCM tag
+          // verification identifies the right combination. Wraps are tried
+          // regardless of the uid label so uid/username mismatches in the
+          // member list do not break decryption.
+          const candidates = Array.from(new Set([me, ...members].filter(Boolean)));
+          const orderedWraps = wrapParts.slice().sort((a, b) => {
+            const au = a.slice(0, a.indexOf(':')).toLowerCase() === me ? 0 : 1;
+            const bu = b.slice(0, b.indexOf(':')).toLowerCase() === me ? 0 : 1;
+            return au - bu;
+          });
+          for (const w of orderedWraps) {
             const colon = w.indexOf(':');
-            if (colon < 0) continue;
-            const uid = w.slice(0, colon).toLowerCase();
+            if (colon < 0 || !idSelf) continue;
             const blob = w.slice(colon + 1);
-            if (uid !== me || !idSelf) continue;
-            // Need sender's public key to reverse ECDH — try members
-            const conv = (typeof A !== 'undefined' && A.conv) ? A.conv(convId) : null;
-            const members = ((conv && (conv.memberIds || conv.member_ids)) || []).map(String).map(s => s.toLowerCase());
-            for (const sid of members) {
-              if (sid === me) continue;
+            for (const sid of candidates) {
               try {
-                const d = await HttpDriver.req('GET', '/api/v3/keys/ecdh?user_id=' + encodeURIComponent(sid));
-                const rawPk = d && (d.ecdh_public_key || (d.data && d.data.ecdh_public_key));
-                if (!rawPk) continue;
-                const jwk = typeof rawPk === 'string' ? JSON.parse(rawPk) : rawPk;
+                const jwk = sid === me ? idSelf.publicJwk : await this._fetchPeerJwk(sid, true);
+                if (!jwk) continue;
+                if (sid !== me) await this._checkPin(sid, jwk, false);
                 const peerPub = await crypto.subtle.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, true, []);
                 const wrapKey = await crypto.subtle.deriveKey({ name: 'ECDH', public: peerPub }, idSelf.privateKey, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
                 const bufw = this._fromB64(blob);
@@ -2408,11 +2683,18 @@ async decrypt(convId, ciphertext, fallbackPlain) {
         } catch (e2) {}
       }
     } else {
-      key = await this._aesFromPeer(convId);
-      if (!key) {
-        try { return (await this.decryptLocal(convId, 'e2ee1:local:' + rest)) || fallbackPlain || ''; } catch (e2) {}
-        return fallbackPlain || '';
+      key = await this._aesFromPeer(convId, false).catch(() => null);
+      if (key) {
+        try {
+          const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, data);
+          return new TextDecoder().decode(pt);
+        } catch (e) { key = null; }
       }
+      // Legacy read-only fallbacks (never used for sending).
+      const legacy = await this._tryLegacyCounterDecrypt(convId, iv, data);
+      if (legacy != null) return legacy;
+      try { return (await this.decryptLocal(convId, 'e2ee1:local:' + rest)) || fallbackPlain || ''; } catch (e2) {}
+      return fallbackPlain || '';
     }
     if (!key) return fallbackPlain || '';
     const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, data);
@@ -2422,7 +2704,9 @@ async decrypt(convId, ciphertext, fallbackPlain) {
   }
 },
 async _localAesKey(convId) {
-  // Bind to THIS device identity private material so server (which only has public keys) cannot derive
+  // Device-local sealing key (for the e2ee3 |sk: sender copy and legacy
+  // e2ee1:local: decryption). Bound to this device's private JWK so the
+  // relay, which only has public keys, cannot derive it.
   let materialStr = 'nyx-local-v2|' + String(convId || '');
   try {
     const k = this._lsKey();
@@ -2439,7 +2723,9 @@ async _localAesKey(convId) {
   return crypto.subtle.importKey('raw', dig, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
 },
 async encryptLocal(convId, text) {
-  if (!text || !window.crypto?.subtle) return { plaintext: text, ciphertext: null };
+  // Internal device-local sealing only (e2ee3 |sk:). Never send the result
+  // as a message ciphertext: recipients cannot decrypt it.
+  if (!text || !window.crypto?.subtle) return { plaintext: null, ciphertext: null, error: 'local_seal_unavailable' };
   try {
     const key = await this._localAesKey(convId);
     const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -2449,7 +2735,7 @@ async encryptLocal(convId, text) {
     return { plaintext: null, ciphertext: 'e2ee1:local:' + this._b64(buf) };
   } catch (e) {
     console.warn('encryptLocal', e);
-    return { plaintext: text, ciphertext: null };
+    return { plaintext: null, ciphertext: null, error: String((e && e.message) || e) };
   }
 },
 async decryptLocal(convId, ciphertext) {
@@ -2470,6 +2756,19 @@ async decryptLocal(convId, ciphertext) {
 
 function captureHashSession() {
 try {
+// Native shell: the session handoff arrives via the bridge, never in a URL.
+if (typeof window !== 'undefined' && window.__NYX_NATIVE__ && window.__NYX_NATIVE__.available) {
+  try {
+    const handoff = typeof window.__NYX_NATIVE__.sessionHandoff === 'function'
+      ? window.__NYX_NATIVE__.sessionHandoff() : window.__NYX_NATIVE__.session;
+    if (handoff && typeof handoff === 'object' && (handoff.token || handoff.session)) {
+      HttpDriver.token = String(handoff.token || handoff.session);
+      if (handoff.username) { HttpDriver.username = String(handoff.username).toLowerCase(); try { ACCOUNT_ID = HttpDriver.username; } catch (e) {} }
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
 const hash = location.hash || '';
 const search = location.search || '';
 const m = hash.match(/[?&#]t=([^&]+)/) || hash.match(/(?:^|[?&#])t=([^&]+)/) || search.match(/[?&]t=([^&]+)/);
@@ -2490,7 +2789,7 @@ sessionStorage.setItem('nyx.session.token', tok);
 localStorage.setItem('nyx.session.token', tok);
 sessionStorage.removeItem('nyx.msg.signedout');
 } catch (e) {}
-console.info('[NYX] captureHashSession ok', tok.slice(0,12), 'len', tok.length);
+console.info('[NYX] captureHashSession ok');
 return true;
 } catch (e) { return false; }
 }
@@ -2522,7 +2821,7 @@ source,
 });
 };
 try {
-const hash = location.hash || '';
+const hash = (typeof window !== 'undefined' && window.__NYX_NATIVE__ && window.__NYX_NATIVE__.available) ? '' : (location.hash || '');
 if (/from=identity|login=ok|t=nxs1/.test(hash)) {
 const tMatch = hash.match(/[?#&]t=([^&]+)/);
 const uMatch = hash.match(/[?#&]u=([^&]+)/);
@@ -2823,7 +3122,7 @@ for (let i = 0; i < list.length; i++) {
 const m = list[i];
 let text = m.plaintext || m.text || m.body || '';
 const ct = m.ciphertext || null;
-if (ct && (String(ct).startsWith('e2ee1:') || String(ct).startsWith('e2ee2:'))) {
+if (ct && (String(ct).startsWith('e2ee1:') || String(ct).startsWith('e2ee2:') || String(ct).startsWith('e2ee3:'))) {
 try { text = await E2EE.decrypt(sp.id, ct, text); } catch (e) { text = text || ''; }
 } else if (!text && ct) { text = ''; }
 messages[sp.id].push({
@@ -2886,19 +3185,17 @@ const sender = String(this.username || sess.username || ACCOUNT_ID || '').toLowe
 let plain = payload.text || '';
 if (!plain && payload.attachments && payload.attachments.length) { plain = payload.attachments.some(function(a){return a&&a.isVoice;}) ? '🎤 Voice message' : '📎 Attachment'; }
 let cipher = null;
+let encError = null;
+let encMissing = [];
 try {
 await E2EE.ensureIdentity().catch(()=>{});
 const enc = await E2EE.encrypt(id, plain);
-if (enc.ciphertext) { cipher = enc.ciphertext; plain = null; }
-else if (plain) {
-  // Fallback: conversation-scoped AES key (still E2EE on client; server only gets ciphertext)
-  try {
-    const enc2 = await E2EE.encryptLocal(id, plain);
-    if (enc2 && enc2.ciphertext) { cipher = enc2.ciphertext; plain = null; }
-  } catch (e2) { console.warn('e2ee local', e2); }
-}
+if (enc.ciphertext) { cipher = enc.ciphertext; plain = null; encMissing = enc.missing || []; }
+else if (enc.error) { encError = enc.error; }
+else if (enc.public) { /* public conversation: plaintext by design */ }
 } catch (e) {
   console.warn('e2ee', e);
+  encError = String((e && (e.code || e.message)) || e);
 }
 // Fail closed when encryption required (DM + private groups only — public channels stay plaintext)
 let needE2ee = String(id).startsWith('dm_') || String(id).startsWith('dm:');
@@ -2908,19 +3205,64 @@ try {
   if (conv && !isPub && !String(id).startsWith('dm_')) needE2ee = true;
   if (isPub) needE2ee = false;
 } catch (eN) {}
-if (needE2ee && !cipher && plain && typeof E2EE !== 'undefined' && E2EE.enabled) {
-  try {
-    const enc3 = await E2EE.encryptLocal(id, plain);
-    if (enc3 && enc3.ciphertext) { cipher = enc3.ciphertext; plain = null; }
-  } catch (e3) {}
-}
-if (needE2ee && !cipher && plain && typeof E2EE !== 'undefined' && E2EE.enabled !== false) {
-  const err = new Error('E2EE_REQUIRED');
+if (needE2ee && !cipher && typeof E2EE !== 'undefined' && E2EE.enabled !== false) {
+  // Fail closed: never send plaintext (or sender-only ciphertext) in an
+  // E2EE conversation when encryption did not produce a recipient-
+  // decryptable ciphertext.
+  const err = new Error(encError ? ('E2EE_REQUIRED: ' + encError) : 'E2EE_REQUIRED');
   err.code = 'E2EE_REQUIRED';
   throw err;
 }
+// Members without a published key cannot read this message; never skip
+// them silently. The sender must explicitly accept, naming who is excluded.
+const confirmedMissing = new Set();
+const confirmMissing = (missing) => {
+  const fresh = (missing || []).filter(u => !confirmedMissing.has(u));
+  if (!fresh.length) return true;
+  let ok = false;
+  try {
+    ok = window.confirm('Some members have no published encryption key and will NOT be able to read this message:\n\n' +
+      fresh.join(', ') + '\n\nSend anyway?');
+  } catch (e) { ok = false; }
+  if (ok) fresh.forEach(u => confirmedMissing.add(u));
+  return ok;
+};
+if (encMissing.length && !confirmMissing(encMissing)) {
+  const err = new Error('E2EE_REQUIRED: members_without_keys:' + encMissing.join(','));
+  err.code = 'E2EE_REQUIRED';
+  throw err;
+}
+// Attachment file keys are wrapped per recipient at send time
+// (e2ee_file_meta v2); the raw key never reaches the relay. In an E2EE
+// conversation an unsealed attachment fails closed instead of uploading
+// plaintext alongside E2EE text.
+const preparedAtts = [];
+for (const a of (payload.attachments || [])) {
+  let meta = a.e2ee_file_meta || a.e2eeFileMeta || null;
+  if (needE2ee && !meta) {
+    const err = new Error('E2EE_REQUIRED: attachment_not_sealed');
+    err.code = 'E2EE_REQUIRED';
+    throw err;
+  }
+  if (meta && meta.key) {
+    const raw = Uint8Array.from(atob(meta.key), c => c.charCodeAt(0));
+    const wrapped = await E2EE.wrapRawKey(id, raw);
+    if (wrapped.missing.length && !confirmMissing(wrapped.missing)) {
+      const err = new Error('E2EE_REQUIRED: members_without_keys:' + wrapped.missing.join(','));
+      err.code = 'E2EE_REQUIRED';
+      throw err;
+    }
+    meta = { e2ee_file: true, v: 2, alg: meta.alg || 'AES-GCM-256', iv: meta.iv, sender, wraps: wrapped.wraps };
+  } else if (meta && meta.wraps && !(meta.wraps[sender])) {
+    // Forwarded/re-sent v2 attachment whose key we cannot unwrap/re-wrap.
+    const err = new Error('E2EE_REQUIRED: attachment_key_unavailable');
+    err.code = 'E2EE_REQUIRED';
+    throw err;
+  }
+  preparedAtts.push(Object.assign({}, a, { e2ee_file_meta: meta }));
+}
 const mid = payload.clientId || ('m-' + Math.random().toString(36).slice(2));
-const atts = (payload.attachments || []).map(a => ({
+const atts = preparedAtts.map(a => ({
 id: a.serverId || a.id || null,
 name: a.name || 'file',
 type: a.type || a.mime || 'application/octet-stream',
@@ -2931,6 +3273,7 @@ id: a.id || a.serverId || null,
       isVoice: !!a.isVoice,
       host: a.host || (location.origin + '/nyx'),
 dur: a.dur || null,
+e2ee_file_meta: a.e2ee_file_meta || null, // prepared above: v2 wraps, never a raw key
 })).filter(a => a.url || a.id);
 const payloadObj = {
 message_id: mid, sender_id: sender, device_id: 'web-messenger',
@@ -2979,13 +3322,11 @@ try {
   await this.req('POST', '/api/v3/messages/send', sendBody, { idem: payload.idempotencyKey || mid });
 } catch (eSend) {
   try {
-    await this.req('POST', '/api/v3/messages/send', {
-      sender_id: sender, user_id: sender, conversation_id: id, conv_id: id, message_id: mid,
-      body: textOut || ' ', plaintext: textOut || ' ',
-      attachments: (atts && atts.length) ? atts : undefined,
-      idempotency_key: (payload.idempotencyKey || mid) + '-r',
-      session: this.token, token: this.token,
-    });
+    // Retry with the exact same body (ciphertext included); never downgrade
+    // an encrypted message to plaintext on retry.
+    await this.req('POST', '/api/v3/messages/send',
+      Object.assign({}, sendBody, { idempotency_key: (payload.idempotencyKey || mid) + '-r' }),
+      { idem: (payload.idempotencyKey || mid) + '-r' });
   } catch (e2) { throw eSend; }
 }
 return {
@@ -3003,9 +3344,39 @@ if (!cid && typeof A !== 'undefined' && A.msgById) {
   try { const mm = A.msgById(id); if (mm) cid = mm.conversationId || mm.convId || ''; } catch (e) {}
 }
 if (!cid && typeof activeConv === 'function' && activeConv()) cid = activeConv().id;
+// Edits go through the same encryption path as sends: no plaintext edits
+// in E2EE conversations (fail closed if encryption cannot engage).
+let cipher = null;
+let plain = text;
+const isDm = String(cid).startsWith('dm_') || String(cid).startsWith('dm:');
+let needE2ee = isDm;
+try {
+  const conv = (typeof A !== 'undefined' && A.conv && cid) ? A.conv(cid) : null;
+  const isPub = !!(conv && (conv.isPublic || conv.is_public || conv.public));
+  if (conv && !isPub) needE2ee = true;
+  if (isPub && !isDm) needE2ee = false;
+} catch (e) {}
+if (needE2ee) {
+  if (!cid) throw new Error('E2EE_REQUIRED: edit_conversation_unknown');
+  const enc = await E2EE.encrypt(cid, text);
+  if (!enc.ciphertext) throw new Error('E2EE_REQUIRED: ' + (enc.error || 'edit_encrypt_failed'));
+  if (enc.missing && enc.missing.length) {
+    let ok = false;
+    try {
+      ok = window.confirm('Some members have no published encryption key and will NOT be able to read this edit:\n\n' +
+        enc.missing.join(', ') + '\n\nSave anyway?');
+    } catch (e) { ok = false; }
+    if (!ok) throw new Error('E2EE_REQUIRED: members_without_keys:' + enc.missing.join(','));
+  }
+  cipher = enc.ciphertext;
+  plain = null;
+}
 await this.req('POST', '/api/v3/messages/edit', {
   message_id: id, id: id, conv_id: cid, conversation_id: cid,
-  sender_id: u, plaintext: text, text: text, body: text, session: this.token,
+  sender_id: u,
+  ciphertext: cipher,
+  plaintext: cipher ? null : plain, text: cipher ? '' : plain, body: cipher ? '' : plain,
+  session: this.token,
 });
 return { id, text, edited: true, conv_id: cid };
 },
@@ -3717,20 +4088,30 @@ if (patch && ('archived' in patch)) {
 }
 return { ok: true, ...(patch || {}) };
 },
-async uploadFile(fileOrBlob, { name, mime, isVoice, onProgress } = {}) {
+async uploadFile(fileOrBlob, { name, mime, isVoice, onProgress, seal } = {}) {
 let blob = fileOrBlob;
 let _fileMeta = null;
-try {
+{
   const conv = (typeof activeConv === 'function') ? activeConv() : null;
   const isPub = !!(conv && (conv.isPublic || conv.is_public || conv.public));
   const isDm = conv && (String(conv.id).startsWith('dm_') || conv.type === 'dm');
-  if (!isPub && (isDm || (conv && conv.type === 'group')) && typeof NyxAttachCrypto !== 'undefined') {
+  const wantSeal = seal === true || (seal !== false && !!conv && !isPub);
+  if (wantSeal) {
+    // Fail closed: if sealing was intended and fails, abort the upload
+    // instead of uploading the plaintext file.
+    if (typeof NyxAttachCrypto === 'undefined') throw new Error('Attachment encryption unavailable; upload aborted');
     if (onProgress) try { onProgress(0.02); } catch (e) {}
-    const sealed = await NyxAttachCrypto.sealBlob(blob);
+    let sealed;
+    try {
+      sealed = await NyxAttachCrypto.sealBlob(blob);
+    } catch (eSeal) {
+      throw new Error('Attachment encryption failed; upload aborted (' + String((eSeal && eSeal.message) || eSeal) + ')');
+    }
+    if (!sealed || !sealed.meta || !sealed.meta.key) throw new Error('Attachment encryption failed; upload aborted');
     blob = sealed.blob;
     _fileMeta = sealed.meta;
   }
-} catch (eSeal) {}
+}
 const _prog = (typeof onProgress === 'function') ? onProgress : null;
 const report = (p) => { if (_prog) try { _prog(Math.max(0, Math.min(1, Number(p) || 0))); } catch (e) {} };
 report(0.05);
@@ -4697,7 +5078,7 @@ $('#pe-av-file', m).onchange = async () => {
     let file = f;
     try { if (typeof compressImageFile === 'function') file = await compressImageFile(f, 512, 0.85); } catch (e) {}
     toast('Uploading photo…', '', 'info');
-    const up = await HttpDriver.uploadFile(file, { name: 'avatar.jpg', mime: file.type || 'image/jpeg' });
+    const up = await HttpDriver.uploadFile(file, { name: 'avatar.jpg', mime: file.type || 'image/jpeg', seal: false });
     const url = (up && up.url) ? (String(up.url).startsWith('http') ? up.url : (location.origin + up.url)) : (up && up.id ? (location.origin + '/nyx/api/v3/attachments/download?id=' + up.id) : null);
     if (!url) throw new Error('upload failed');
     peAvatarUrl = url;
@@ -5842,6 +6223,51 @@ function resolveAttachmentUrl(a) {
 
 function hydrateMediaElements(root) {
   const scope = root || document;
+  // Sealed (E2EE) attachments: fetch ciphertext, openBlob-decrypt, then
+  // point preview elements at the decrypted blob URL. Download/open
+  // anchors decrypt lazily on click (shared cache with previews).
+  try {
+    const seen = Object.create(null);
+    scope.querySelectorAll('[data-e2ee-att]').forEach(el => {
+      const regKey = el.getAttribute('data-e2ee-att');
+      if (!regKey || typeof NyxAttachCrypto === 'undefined') return;
+      if (el.tagName === 'A') {
+        if (el.dataset.e2eeBound === '1') return;
+        el.dataset.e2eeBound = '1';
+        el.addEventListener('click', async (ev) => {
+          ev.preventDefault(); ev.stopPropagation();
+          try {
+            const url = await NyxAttachCrypto.decryptedObjectUrl(regKey);
+            if (el.hasAttribute('download')) {
+              const tmp = document.createElement('a');
+              tmp.href = url;
+              tmp.download = el.getAttribute('download') || 'file';
+              document.body.appendChild(tmp); tmp.click(); tmp.remove();
+            } else {
+              window.open(url, '_blank', 'noopener');
+            }
+          } catch (e) {
+            try { toast('Attachment', 'Could not decrypt attachment: ' + String((e && e.message) || e), 'warn'); } catch (e2) {}
+          }
+        });
+        return;
+      }
+      if (el.classList && (el.classList.contains('voicecard') || el.classList.contains('vn-play'))) return; // decrypt on play
+      if (seen[regKey]) return;
+      seen[regKey] = true;
+      NyxAttachCrypto.decryptedObjectUrl(regKey).then(url => {
+        scope.querySelectorAll('[data-e2ee-att]').forEach(t => {
+          if (t.getAttribute('data-e2ee-att') !== regKey) return;
+          if (t.tagName === 'IMG' || t.tagName === 'VIDEO' || t.tagName === 'IFRAME' || t.tagName === 'AUDIO') {
+            t.src = url;
+            if (t.load) try { t.load(); } catch (e) {}
+          }
+          if (t.hasAttribute && t.hasAttribute('data-img')) t.dataset.img = url;
+          if (t.hasAttribute && t.hasAttribute('data-vid')) t.dataset.vid = url;
+        });
+      }).catch(e => console.warn('[NYX] attachment decrypt failed', e));
+    });
+  } catch (e) {}
   scope.querySelectorAll('audio[data-src], img[data-src-fetch]').forEach(async el => {
     const src = el.getAttribute('data-src') || el.getAttribute('data-src-fetch');
     if (!src || el.dataset.hydrated === '1') return;
@@ -6001,13 +6427,8 @@ const NyxPrivacy = {
     if (!p.secretArchivePin) return true;
     return prompt('Secret archive PIN') === p.secretArchivePin;
   },
-  safetyNumber(a, b) {
-    const s = [String(a||''), String(b||'')].map(x => x.toLowerCase()).sort().join('|');
-    let h = 0;
-    for (let i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
-    const n = Math.abs(h).toString(16).padStart(8, '0');
-    return (n + n + n + n).slice(0, 16).match(/.{4}/g).join(' ');
-  },
+  // Safety numbers are derived from both real public keys via
+  // NyxSafety.numberForPeer(); there is no username-only fallback.
   reportUser(uid, reason) {
     const list = NyxStore.get('nyx.reports.v1', []);
     list.push({ uid, reason, at: Date.now(), by: ACCOUNT_ID });
@@ -6299,8 +6720,8 @@ function openNyxPrivacySettings() {
       <button class="switch ${p.readReceiptsDefault?'on':''}" id="pv-rr"></button></div>
     <div class="setrow"><div class="sri"><div class="srt">Screenshot protection (warn)</div></div>
       <button class="switch ${p.screenshotProtect?'on':''}" id="pv-ss"></button></div>
-    <div class="setrow"><div class="sri"><div class="srt">Sealed sender</div><div class="srd">Prefer hiding sender metadata on this device</div></div>
-      <button class="switch ${p.sealedSender?'on':''}" id="pv-seal"></button></div>
+    <div class="setrow"><div class="sri"><div class="srt">Sealed sender</div><div class="srd">Not implemented in this build — the relay can see sender metadata. Message content in DMs/private groups uses ECDH P-256 + AES-256-GCM.</div></div>
+      <button class="switch" id="pv-seal" disabled aria-label="Sealed sender not implemented"></button></div>
     <div class="setrow"><div class="sri"><div class="srt">Forward without my name</div></div>
       <button class="switch ${p.forwardHideSender?'on':''}" id="pv-fwd"></button></div>
     <div class="setrow"><div class="sri"><div class="srt">Safety number alerts</div></div>
@@ -6322,7 +6743,7 @@ function openNyxPrivacySettings() {
       <button class="switch ${p.torMode?'on':''}" id="pv-tor"></button></div>
     <div class="mrow"><button class="btn pri" id="pv-save">Save</button></div>`);
   const tog = (id) => { const el = $(id, m); if (el) el.onclick = () => el.classList.toggle('on'); };
-  ['#pv-rr','#pv-ss','#pv-seal','#pv-fwd','#pv-safe','#pv-lock','#pv-tor'].forEach(tog);
+  ['#pv-rr','#pv-ss','#pv-fwd','#pv-safe','#pv-lock','#pv-tor'].forEach(tog);
   $$('#pv-ls button', m).forEach(b => b.onclick = () => { $$('#pv-ls button', m).forEach(x=>x.classList.remove('on')); b.classList.add('on'); });
   $$('#pv-dis button', m).forEach(b => b.onclick = () => { $$('#pv-dis button', m).forEach(x=>x.classList.remove('on')); b.classList.add('on'); });
   $('#pv-save', m).onclick = () => {
@@ -6332,7 +6753,7 @@ function openNyxPrivacySettings() {
       lastSeen: ($('#pv-ls .on', m) && $('#pv-ls .on', m).dataset.v) || 'everyone',
       readReceiptsDefault: $('#pv-rr', m).classList.contains('on'),
       screenshotProtect: $('#pv-ss', m).classList.contains('on'),
-      sealedSender: $('#pv-seal', m).classList.contains('on'),
+      sealedSender: false,
       forwardHideSender: $('#pv-fwd', m).classList.contains('on'),
       safetyAlerts: $('#pv-safe', m).classList.contains('on'),
       autoDisappearDmMs: Number(($('#pv-dis .on', m) && $('#pv-dis .on', m).dataset.ms) || 0),
@@ -7041,7 +7462,7 @@ const NyxStickers = {
     this.save(p);
   },
   async addImage(file) {
-    const up = await HttpDriver.uploadFile(file, { name: file.name || 'sticker.png', mime: file.type || 'image/png' });
+    const up = await HttpDriver.uploadFile(file, { name: file.name || 'sticker.png', mime: file.type || 'image/png', seal: false });
     const url = up && (up.url || (up.id && (location.origin + '/nyx/api/v3/attachments/download?id=' + up.id)));
     if (!url) throw new Error('upload failed');
     const p = this.load();
@@ -7312,9 +7733,14 @@ function bindMediaSuite(root, conv) {
     el.onclick = (e) => { e.preventDefault(); e.stopPropagation(); openImageViewer(el.dataset.img, imgs); };
   });
   root.querySelectorAll('[data-voice-play]').forEach(btn => {
-    btn.onclick = (e) => {
+    btn.onclick = async (e) => {
       e.stopPropagation();
-      const src = btn.getAttribute('data-voice-play');
+      let src = btn.getAttribute('data-voice-play');
+      const regKey = btn.getAttribute('data-e2ee-att');
+      if (regKey && !String(src || '').startsWith('blob:') && typeof NyxAttachCrypto !== 'undefined') {
+        try { src = await NyxAttachCrypto.decryptedObjectUrl(regKey); }
+        catch (err) { try { toast('Voice unavailable', 'Could not decrypt voice message', 'warn'); } catch (e2) {} return; }
+      }
       const card = btn.closest('.voicecard');
       let audio = card && card._audio;
       if (!audio) {
@@ -7437,33 +7863,39 @@ function attachmentHtml(a) {
   if (!src) {
     return `<span class="att-file" role="note" aria-label="Attachment unavailable"><span class="afn">${esc(a?.name || 'file')}</span><br/><span class="afs">unavailable</span></span>`;
   }
+  // Sealed attachment: never point preview/download at the ciphertext URL;
+  // hydrateMediaElements decrypts via NyxAttachCrypto.openBlob first.
+  const regKey = (a.e2ee_file_meta || a.e2eeFileMeta) && typeof NyxAttachCrypto !== 'undefined'
+    ? NyxAttachCrypto.register(a, src) : null;
+  const enc = regKey ? ` data-e2ee-att="${esc(regKey)}"` : '';
+  const pvSrc = regKey ? '' : src;
   if (kind === 'image' && (typeof prefs === 'undefined' || prefs.mediaPreviews !== false)) {
     const nm = esc(a.name || 'Photo');
     return `<span class="att-media att-photo" data-media-group="${esc(a.id||a.serverId||src)}">
-      <img class="att-img" src="${src}" alt="${nm}" data-img="${src}" loading="lazy" decoding="async"
+      <img class="att-img" src="${pvSrc}" alt="${nm}" data-img="${pvSrc}"${enc} loading="lazy" decoding="async"
         onerror="this.onerror=null;this.classList.add('att-broken');this.alt='Image unavailable';"/>
       <span class="att-media-bar">
-        <button type="button" class="btn sm ghost att-act" data-img="${src}" title="View">🔍</button>
-        <a class="btn sm ghost att-act" href="${src}" download="${nm}" title="Download" target="_blank" rel="noopener">⬇</a>
+        <button type="button" class="btn sm ghost att-act" data-img="${pvSrc}"${enc} title="View">🔍</button>
+        <a class="btn sm ghost att-act" href="${regKey ? '#' : src}"${enc} download="${nm}" title="Download" target="_blank" rel="noopener">⬇</a>
       </span>
     </span>`;
   }
   if (kind === 'video' && (typeof prefs === 'undefined' || prefs.mediaPreviews !== false)) {
     return `<span class="att-media att-video">
-      <video class="att-vid" src="${src}" controls playsinline preload="metadata" data-vid="${src}"></video>
+      <video class="att-vid" src="${pvSrc}" controls playsinline preload="metadata" data-vid="${pvSrc}"${enc}></video>
       <span class="att-media-bar">
-        <a class="btn sm ghost att-act" href="${src}" download title="Download" target="_blank" rel="noopener">⬇</a>
+        <a class="btn sm ghost att-act" href="${regKey ? '#' : src}"${enc} download title="Download" target="_blank" rel="noopener">⬇</a>
       </span>
     </span>`;
   }
   if (kind === 'pdf' || String(a.mime||a.type||'').includes('pdf') || /\.pdf$/i.test(a.name||'')) {
-    return `<span class="att-media att-pdf"><iframe class="att-pdf-frame" src="${src}" title="${esc(a.name||'PDF')}"></iframe>
-      <span class="att-media-bar"><a class="btn sm ghost" href="${src}" target="_blank" rel="noopener">Open PDF</a>
-      <a class="btn sm ghost" href="${src}" download>⬇</a></span></span>`;
+    return `<span class="att-media att-pdf"><iframe class="att-pdf-frame" src="${pvSrc}"${enc} title="${esc(a.name||'PDF')}"></iframe>
+      <span class="att-media-bar"><a class="btn sm ghost" href="${regKey ? '#' : src}"${enc} target="_blank" rel="noopener">Open PDF</a>
+      <a class="btn sm ghost" href="${regKey ? '#' : src}"${enc} download>⬇</a></span></span>`;
   }
   if (String(a.mime||'').includes('word') || /\.(doc|docx)$/i.test(a.name||'')) {
     return `<span class="att-file att-doc"><span class="afn">📄 ${esc(a.name||'Document')}</span>
-      <a class="btn sm" href="${src}" target="_blank" rel="noopener">Open</a></span>`;
+      <a class="btn sm" href="${regKey ? '#' : src}"${enc} target="_blank" rel="noopener">Open</a></span>`;
   }
   if (kind === 'audio') {
     const durSec = Number(a.dur) || 0;
@@ -7472,19 +7904,19 @@ function attachmentHtml(a) {
     const sizeLabel = a.size ? fmtBytes(a.size) : '';
     const vid = a.id || a.serverId || a.localKey || '';
     // Prefer server URL; localKey for instant play
-    let playSrc = src;
+    let playSrc = regKey ? '' : src;
     if (vid && VoicePlayer.localBlobs[vid]) playSrc = VoicePlayer.localBlobs[vid];
     const safeSrc = String(playSrc || src || '').replace(/"/g, '');
     const safeId = String(vid || '').replace(/"/g, '');
-    return `<span class="voicecard" role="group" aria-label="Voice message" data-voice-src="${safeSrc}" data-voice-id="${safeId}">
-<button type="button" class="vn-play" data-voice-play="${safeSrc}" data-voice-id="${safeId}" aria-label="Play"><svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></button>
+    return `<span class="voicecard" role="group" aria-label="Voice message" data-voice-src="${safeSrc}" data-voice-id="${safeId}"${enc}>
+<button type="button" class="vn-play" data-voice-play="${safeSrc}" data-voice-id="${safeId}"${enc} aria-label="Play"><svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></button>
 <span class="vmeta">
 <span class="vn-top"><span class="vn-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
 <input type="range" class="vn-seek" min="0" max="100" value="0" aria-label="Seek"/></span>
 <span class="vd"><span class="vn-time">0:00</span><span class="vn-sep">/</span><span class="vn-dur">${durLabel}</span>${sizeLabel ? `<span class="vn-sep">·</span><span class="vn-sz">${sizeLabel}</span>` : ''}</span>
 </span></span>`;
   }
-return `<span class="att-file" data-att="${esc(src)}" role="button" tabindex="0" aria-label="Attachment ${esc(a.name || 'file')}">${kind === 'image' ? IC.image : kind === 'audio' ? IC.mic : IC.file}<span><span class="afn">${esc(a.name || 'file')}</span><br/><span class="afs">${fmtBytes(a.size || 0)} · <a href="${src}?download=1" download="${esc(a.name || 'file')}">Download</a></span></span></span>`;
+return `<span class="att-file" ${regKey ? '' : `data-att="${esc(src)}"`} role="button" tabindex="0" aria-label="Attachment ${esc(a.name || 'file')}">${kind === 'image' ? IC.image : kind === 'audio' ? IC.mic : IC.file}<span><span class="afn">${esc(a.name || 'file')}</span><br/><span class="afs">${fmtBytes(a.size || 0)} · <a href="${regKey ? '#' : src + '?download=1'}"${enc} download="${esc(a.name || 'file')}">Download</a></span></span></span>`;
 }
 
 function normalizeReactions(raw) {
@@ -7801,6 +8233,10 @@ const primary = [
   } },
   { label: 'Forward', icon: IC.fwd || IC.share || IC.reply, action: async () => {
     try {
+      if ((m.attachments || []).some(a => a && a.e2ee_file_meta && a.e2ee_file_meta.wraps)) {
+        toast('Forward', 'Messages with sealed attachments cannot be forwarded yet (the file key is wrapped for this conversation only).', 'warn');
+        return;
+      }
       const targets = (A.D.conversations || []).filter(x => x.id !== conv.id && x.type !== 'saved');
       if (!targets.length) { toast('No chats', 'Open another chat to forward into.', 'info'); return; }
       const sorted = targets.sort((a,b) => (b.lastMessageAt||0)-(a.lastMessageAt||0)).slice(0, 12);
@@ -8045,7 +8481,7 @@ $$('[data-refile]', slot).forEach(b => b.onclick = async () => {
     if (NyxApi.mode === 'live' && HttpDriver.token && f.blob) {
       const up = await HttpDriver.uploadFile(f.blob, { name: f.name || (f.isVoice ? 'voice.webm' : 'file'), mime: f.mime || f.type || 'application/octet-stream', isVoice: !!f.isVoice });
       if (!up || !up.id) throw new Error('upload failed');
-      f.serverId = up.id; f.id = up.id;
+      f.serverId = up.id; f.id = up.id; f.e2ee_file_meta = up.e2ee_file_meta || null;
       f.url = up.url ? (String(up.url).startsWith('http') ? up.url : location.origin + up.url) : (location.origin + '/nyx/api/v3/attachments/download?id=' + up.id);
       f.progress = 100;
       try { if (f.isVoice) VoicePlayer.registerLocal(up.id, f.localKey && VoicePlayer.localBlobs[f.localKey] || f.url); } catch (e) {}
@@ -8134,7 +8570,7 @@ added++;
     });
     if (ff.cancelled) return;
     if (!up || !up.id) throw new Error('upload returned no id');
-    ff.serverId = up.id; ff.id = up.id;
+    ff.serverId = up.id; ff.id = up.id; ff.e2ee_file_meta = up.e2ee_file_meta || null;
     ff.url = up.url ? (String(up.url).startsWith('http') ? up.url : (location.origin + (String(up.url).startsWith('/')?up.url:('/nyx/'+up.url)))) : (location.origin + '/nyx/api/v3/attachments/download?id=' + encodeURIComponent(up.id));
     ff.host = up.host || (location.origin + '/nyx');
     ff.progress = 100; ff.error = null;
@@ -8261,7 +8697,7 @@ const VoicePlayer = {
     const id = btn.getAttribute('data-voice-id') || card?.getAttribute('data-voice-id') || '';
     const timeEl = card?.querySelector('.vn-time');
     const seekEl = card?.querySelector('.vn-seek');
-    if (!src && !id) { toast('Voice unavailable', 'No audio source', 'warn'); return; }
+    if (!src && !id && !btn.getAttribute('data-e2ee-att')) { toast('Voice unavailable', 'No audio source', 'warn'); return; }
     if (this.currentBtn === btn && this.current && !this.current.paused) {
       this.current.pause();
       this.setPlayingUi(btn, card, false);
@@ -8275,9 +8711,17 @@ const VoicePlayer = {
     this.setPlayingUi(btn, card, true);
     const candidates = [];
     if (id && this.localBlobs[id]) candidates.push(this.localBlobs[id]);
-    const abs = this.absUrl(src);
-    if (abs) candidates.push(abs);
-    if (id) candidates.push(location.origin + '/nyx/api/v3/attachments/download?id=' + encodeURIComponent(id));
+    const regKey = btn.getAttribute('data-e2ee-att') || (card && card.getAttribute('data-e2ee-att')) || '';
+    if (regKey && !candidates.length && typeof NyxAttachCrypto !== 'undefined') {
+      // Sealed voice note: only the decrypted blob is playable; the remote
+      // URL is ciphertext and must not be fetched as audio.
+      try { candidates.push(await NyxAttachCrypto.decryptedObjectUrl(regKey)); }
+      catch (e) { toast('Voice unavailable', 'Could not decrypt voice message', 'warn'); this.setPlayingUi(btn, card, false); return; }
+    } else {
+      const abs = this.absUrl(src);
+      if (abs) candidates.push(abs);
+      if (id) candidates.push(location.origin + '/nyx/api/v3/attachments/download?id=' + encodeURIComponent(id));
+    }
     // unique
     const seen = new Set();
     const list = candidates.filter(c => c && !seen.has(c) && seen.add(c));
@@ -8529,6 +8973,7 @@ const Voice = { /*nyx-voice-seal*/
       if (!up || !up.id) throw new Error('upload returned no id');
       f.serverId = up.id;
       f.id = up.id;
+      f.e2ee_file_meta = up.e2ee_file_meta || null;
       VoicePlayer.registerLocal(up.id, localUrl);
       if (up.url) {
         f.url = up.url.startsWith('http') ? up.url : (location.origin + (up.url.startsWith('/') ? up.url : '/nyx/' + up.url));
@@ -8695,10 +9140,14 @@ if (tBtn) tBtn.onclick = () => {
     } },
     conv && (conv.type==='group') ? { label: 'Group pro tools', action: () => openGroupProPanel(conv) } : null,
     conv && (conv.type==='channel') ? { label: 'Channel pro tools', action: () => openChannelProPanel(conv) } : null,
-    { label: 'Safety number', action: () => {
-      const peer = (conv.memberIds||[]).find(id => id !== ACCOUNT_ID) || '';
-      const sn = NyxPrivacy.safetyNumber(ACCOUNT_ID, peer || conv.id);
-      openModal(`<h2>Safety number</h2><p class="mdesc">Verify with your contact out-of-band.</p><div class="mono" style="font-size:18px;letter-spacing:2px">${esc(sn)}</div><div class="mrow"><button class="btn pri" onclick="(window.closeModal||function(){})()">Close</button></div>`);
+    { label: 'Safety number', action: async () => {
+      const peer = (conv.memberIds||[]).find(id => String(id).toLowerCase() !== String(ACCOUNT_ID).toLowerCase()) || '';
+      const info = peer && typeof NyxSafety !== 'undefined' ? await NyxSafety.numberForPeer(peer) : null;
+      if (!info || !info.number) {
+        openModal(`<h2>Safety number</h2><p class="mdesc">No published encryption key was found for this contact, so no safety number can be computed. Safety numbers are derived from both real public keys (ECDH P-256); they are never derived from usernames.</p><div class="mrow"><button class="btn pri" onclick="(window.closeModal||function(){})()">Close</button></div>`);
+        return;
+      }
+      openModal(`<h2>Safety number</h2><p class="mdesc">Verify with your contact out-of-band. Derived from both public keys (SHA-256, ECDH P-256 + AES-256-GCM scheme).</p><div class="mono" style="font-size:16px;letter-spacing:1px;word-break:break-all">${esc(info.number)}</div>${info.pinChanged ? `<p class="mdesc" style="color:var(--crit)">Warning: this contact's key differs from the previously pinned key.<br/>Pinned: <span class="mono">${esc(info.oldFingerprint || '')}</span><br/>Current: <span class="mono">${esc(info.peerFingerprint || '')}</span></p>` : ''}<div class="mrow"><button class="btn pri" onclick="(window.closeModal||function(){})()">Close</button></div>`);
     } },
     { label: 'Report user…', action: () => {
       const peer = (conv.memberIds||[]).find(id => id !== ACCOUNT_ID);
@@ -8779,6 +9228,7 @@ if (schBtn) schBtn.onclick = async () => {
         url: (f.url && !String(f.url).startsWith('blob:')) ? f.url : null,
         host: f.host || (location.origin + '/nyx'),
         asFile: !!f.asFile, isVoice: !!f.isVoice,
+        e2ee_file_meta: f.e2ee_file_meta || null,
       })),
       sendAt: ts,
       createdAt: Date.now(),
@@ -9361,6 +9811,14 @@ function applyDraftsFromPrefs(prefsObj) {
 }
 async function tryServerSchedule(job) {
   try {
+    // Server-side scheduling would hand the relay plaintext (and any raw
+    // attachment file key). Only public conversations may use it; E2EE
+    // conversations stay in the device queue and encrypt at send time.
+    const conv = (typeof A !== 'undefined' && A.conv) ? A.conv(job.convId) : null;
+    const isPub = !!(conv && (conv.isPublic || conv.is_public || conv.public)) &&
+      !String(job.convId).startsWith('dm_') && !String(job.convId).startsWith('dm:');
+    if (!isPub) return null;
+    if ((job.attachments || []).some(a => a && a.e2ee_file_meta && a.e2ee_file_meta.key)) return null;
     const d = await HttpDriver.req('POST', '/api/v3/messages/schedule', {
       conversation_id: job.convId,
       conv_id: job.convId,
@@ -9452,7 +9910,7 @@ if (S.staged.some(f => f.isVoice && !f.serverId && f.blob && !f.error)) {
         onProgress: (p) => { f.progress = Math.max(15, Math.min(99, Math.round(Number(p) * 100))); renderAttachSlot(); },
       });
       if (!up || !up.id) throw new Error('voice upload failed');
-      f.serverId = up.id; f.id = up.id;
+      f.serverId = up.id; f.id = up.id; f.e2ee_file_meta = up.e2ee_file_meta || null;
       f.url = up.url ? (String(up.url).startsWith('http') ? up.url : location.origin + up.url) : (location.origin + '/nyx/api/v3/attachments/download?id=' + up.id);
       f.progress = 100; f.error = null;
       try { VoicePlayer.registerLocal(up.id, f.url.startsWith('blob:') ? f.url : (f.localKey && VoicePlayer.localBlobs[f.localKey]) || f.url); } catch (e) {}
@@ -9487,6 +9945,7 @@ const attachments = ready.map(f => ({
   host: f.host || (location.origin + '/nyx'),
   dur: f.dur || null,
   isVoice: !!f.isVoice,
+  e2ee_file_meta: f.e2ee_file_meta || null,
   asFile: !!f.asFile,
   sendAs: f.sendAs || (f.asFile ? 'file' : 'auto'),
 })).filter(a => !a.isVoice || a.serverId || a.url);
@@ -10557,7 +11016,7 @@ ${sw('twoFactorHint', 'Two-factor reminder', 'Show a banner until 2FA is enabled
 </div>
 <div class="hint" style="margin-top:8px">Setup opens the identity gateway flow when available; otherwise codes are stored device-local for this build.</div>
 <div class="kv"><span class="k">Identity file</span><span class="v">.nyxid · NYXID v1</span></div>
-<div class="kv"><span class="k">Encryption</span><span class="v" style="color:var(--warn)">DM E2EE · content_hash integrity</span></div></div>`,
+<div class="kv"><span class="k">Encryption</span><span class="v" style="color:var(--warn)">DM/private-group E2EE: ECDH P-256 + AES-256-GCM (static keys, no forward secrecy); public conversations are plaintext</span></div></div>`,
 notifications: `<div class="setsec"><h3>By conversation type</h3><div class="sd">Per-conversation mute always wins (conversation scope).</div>
 ${sw('notifDM', 'Direct messages', 'Alerts for new DMs.', 'account')}
 ${sw('notifMentions', 'Mentions', 'High priority even in muted conversations.', 'account')}
@@ -10599,7 +11058,7 @@ storage: `<div class="setsec"><h3>Local data</h3><div class="sd">Device-scoped k
 <div id="sch-list"></div>
 <button class="btn sm" id="st-sch-refresh" style="margin-top:8px">Refresh list</button>
 </div></div><div class="setsec"><h3>Attachments</h3><div class="sd">Uploads stay in-browser (object URLs, revoked on removal/deletion/sign-out).</div><div class="kv"><span class="k">Size limit</span><span class="v">25 MB</span></div><div class="kv"><span class="k">Rejected types</span><span class="v">html · svg · scripts · executables</span></div><div class="kv"><span class="k">Voice format</span><span class="v">${esc(Voice.pickMime() || 'browser default')}</span></div></div>`,
-network: `<div class="setsec"><h3>API connection</h3><div class="sd">Connect a real NYX server implementing the documented contract. Tokens are MEMORY-ONLY.</div><div class="kv"><span class="k">Active driver</span><span class="v" style="color:${NyxApi.mode === 'live' ? 'var(--ok)' : 'var(--warn)'}">${NyxApi.mode === 'live' ? 'LIVE API' : 'DEMO ADAPTER'}</span></div><div class="field" style="margin-top:12px"><label for="api-base">API base URL</label><input class="input mono" id="api-base" type="url" placeholder="https://nyx.example.com/api/v1" value="${esc(prefs.apiBase || '')}" autocomplete="off"/></div><div class="field"><label for="api-token">Bearer token <span style="color:var(--text-3)">(memory-only)</span></label><input class="input mono" id="api-token" type="password" placeholder="••••••••" autocomplete="off"/></div><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn pri sm" id="api-connect">${IC.plug} Test & connect</button>
+network: `<div class="setsec"><h3>API connection</h3><div class="sd">Connect a real NYX server implementing the documented contract. On the web, the session token is stored in browser storage; the native client keeps it in the encrypted vault.</div><div class="kv"><span class="k">Active driver</span><span class="v" style="color:${NyxApi.mode === 'live' ? 'var(--ok)' : 'var(--warn)'}">${NyxApi.mode === 'live' ? 'LIVE API' : 'DEMO ADAPTER'}</span></div><div class="field" style="margin-top:12px"><label for="api-base">API base URL</label><input class="input mono" id="api-base" type="url" placeholder="https://nyx.example.com/api/v1" value="${esc(prefs.apiBase || '')}" autocomplete="off"/></div><div class="field"><label for="api-token">Bearer token <span style="color:var(--text-3)">(stored in browser storage on web)</span></label><input class="input mono" id="api-token" type="password" placeholder="••••••••" autocomplete="off"/></div><div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn pri sm" id="api-connect">${IC.plug} Test & connect</button>
 ${NyxApi.mode === 'live' ? `<button class="btn sm" id="api-disc">Disconnect (use demo)</button>` : ''}
 </div><div class="hint" id="api-result" role="status"></div></div><div class="setsec"><h3>Transport diagnostics</h3><div class="sd">Real values — nothing invented. No secrets included.</div><div class="kv"><span class="k">Status</span><span class="v">${Net.status}</span></div><div class="kv"><span class="k">Endpoint</span><span class="v">${NyxApi.mode === 'live' ? esc(HttpDriver.base) : 'nyx-berlin-01 (simulated)'}</span></div><div class="kv"><span class="k">Last sync</span><span class="v">${new Date(Net.lastSync).toLocaleTimeString()}</span></div><div class="kv"><span class="k">Measured RTT</span><span class="v" id="net-rtt">${Net._rtt != null ? Net._rtt + ' ms' : '—'}</span></div><div class="kv"><span class="k">Queued offline sends</span><span class="v">${Net.queueSize}</span></div><div class="kv"><span class="k">Failed messages</span><span class="v">${countFailed()}</span></div><div class="kv"><span class="k">Malformed events rejected</span><span class="v">${Net.rejectedEvents}</span></div><div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap"><button class="btn sm" id="net-ping">${IC.activity} Measure RTT</button><button class="btn sm" id="net-diag">${IC.copy} Copy diagnostics</button><button class="btn sm dgr" id="net-drop">${IC.wifi} Simulate disconnect</button><button class="btn sm pri" id="net-recon">${IC.refresh} Reconnect & resync</button></div></div>
 <div class="setsec"><h3>NYX credits & mining</h3><div class="sd">Earn NYX for useful relay work. Balance is off-chain ledger; sealed on the work-chain.</div>
@@ -11757,7 +12216,7 @@ async function livePollSync() {
         }
         let text = m.plaintext || m.text || m.body || '';
         const ct = m.ciphertext || null;
-        if (ct && (String(ct).startsWith('e2ee1:') || String(ct).startsWith('e2ee2:'))) {
+        if (ct && (String(ct).startsWith('e2ee1:') || String(ct).startsWith('e2ee2:') || String(ct).startsWith('e2ee3:'))) {
           try { text = await E2EE.decrypt(cid, ct, text); } catch (e) { text = text || ''; }
         }
         const mapped = mapServerMessage(Object.assign({}, m, {

@@ -1,0 +1,177 @@
+{
+  "$defs": {
+    "relay": {
+      "additionalProperties": false,
+      "properties": {
+        "active_users": {
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "capabilities": {
+          "items": {
+            "maxLength": 64,
+            "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "capacity": {
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "consecutive_failures": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "type": "string"
+        },
+        "last_check_utc": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_fail_utc": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_ok_utc": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "latency_ms": {
+          "minimum": 0,
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min_client": {
+          "maxLength": 32,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "protocol": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "region": {
+          "maxLength": 64,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "online: last check ok. degraded: health reported degraded. unresponsive: 1-2 consecutive failed checks. offline: >=3 consecutive failed checks. maintenance: relay reported maintenance. disabled: admin-disabled in seeds. incompatible: protocol != 3. unverified: never successfully checked.",
+          "enum": [
+            "online",
+            "degraded",
+            "unresponsive",
+            "offline",
+            "maintenance",
+            "disabled",
+            "incompatible",
+            "unverified"
+          ]
+        },
+        "trust": {
+          "enum": [
+            "verified",
+            "unverified"
+          ]
+        },
+        "url": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        },
+        "version": {
+          "maxLength": 64,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "url",
+        "name",
+        "region",
+        "protocol",
+        "version",
+        "capabilities",
+        "status",
+        "enabled",
+        "trust",
+        "last_ok_utc",
+        "last_fail_utc",
+        "last_check_utc",
+        "latency_ms",
+        "consecutive_failures",
+        "active_users",
+        "capacity",
+        "min_client"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://github.com/MHDLabs/Nyx/blob/main/registry/schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "generated_at_utc": {
+      "description": "UTC generation time of this snapshot; null only for the initial empty registry. Clients reject snapshots older than their cache (rollback protection).",
+      "format": "date-time",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "relays": {
+      "items": {
+        "$ref": "#/$defs/relay"
+      },
+      "maxItems": 512,
+      "type": "array"
+    },
+    "schema": {
+      "const": 1
+    }
+  },
+  "required": [
+    "schema",
+    "generated_at_utc",
+    "relays"
+  ],
+  "title": "NYX relay registry (schema 1)",
+  "type": "object"
+}

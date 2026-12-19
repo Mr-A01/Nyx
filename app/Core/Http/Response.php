@@ -13,6 +13,8 @@ class Response
 
     public function status(): int { return $this->status; }
 
+    public function content(): string { return (string)$this->content; }
+
     public function header(string $name, string $value): static
     {
         $this->headers[$name] = $value;

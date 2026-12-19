@@ -9,10 +9,7 @@ on:
       - '.github/workflows/static.yml'
   workflow_dispatch:
 
-permissions:
-  contents: read
-  pages: write
-  id-token: write
+permissions: {}
 
 concurrency:
   group: "pages"
@@ -24,8 +21,14 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Assemble site
         run: |
           mkdir -p _site
@@ -39,16 +42,16 @@ jobs:
           test -f _site/documentation.html || cp docs/Whitpaper-and-Doucument/NYX-Doucument-01.html _site/documentation.html
           # Optional brand assets
           mkdir -p _site/assets
-          cp -r docs/site/assets/* _site/assets/ 2>/dev/null || true
-          cp docs/assets/*.svg _site/assets/ 2>/dev/null || true
+          cp -r docs/site/assets/. _site/assets/
+          cp docs/assets/nyx-logo.png _site/assets/
           # Convenience redirects / aliases
           cp _site/whitepaper.html _site/NYX-Whitpaper-01.html
           cp _site/documentation.html _site/NYX-Doucument-01.html
           # Simple 404 back home
           printf '%s\n' '<!DOCTYPE html><meta http-equiv="refresh" content="0;url=./"><a href="./">NYX</a>' > _site/404.html
-      - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
-      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: '_site'
       - id: deployment
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

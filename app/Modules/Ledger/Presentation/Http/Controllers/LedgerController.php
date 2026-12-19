@@ -128,7 +128,8 @@ final class LedgerController
                 return ApiEnvelope::ok(['tx' => $tx, 'balance' => $src]);
             });
         });
-        return $result instanceof JsonResponse ? $result : ApiEnvelope::error('transfer failed', 500);
+        // Both lock closures return JsonResponse on every path.
+        return $result;
     }
 
     /** Bootstrap credits for new users / demos (idempotent small grant). */

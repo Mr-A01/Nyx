@@ -23,8 +23,9 @@ final class SecurityController
 
     private function uid(Request $r, array $b = []): string
     {
-        $u = AuthContext::userId($r, $b);
-        return $u !== '' ? $u : (string)($b['user_id'] ?? '');
+        // Session-validated identity only; a body user_id is an
+        // impersonation vector and is never trusted here.
+        return AuthContext::userId($r, $b);
     }
 
     /** List active sessions for the authenticated user. */
@@ -63,8 +64,9 @@ final class SecurityController
         $b = $r->json() ?? [];
         $uid = $this->uid($r, $b);
         if ($uid === '') return ApiEnvelope::error('unauthorized', 401);
-        $target = (string)($b['session_id'] ?? '');
+        $target = (string)($b['session_id'] ?? $b['token'] ?? $b['session'] ?? '');
         $all = !empty($b['all']);
+        $others = !empty($b['others']) || str_ends_with($r->path(), 'revoke-others');
         $current = AuthContext::bearerToken($r);
         $revoked = 0;
         $root = $this->store()->root() . '/sessions';
@@ -76,7 +78,7 @@ final class SecurityController
                 $token = (string)($rec['session'] ?? $rec['token'] ?? basename($f, '.json'));
                 $sid = substr(hash('sha256', $token), 0, 16);
                 if (hash_equals($current, $token) && !$all) continue; // keep current unless forced
-                if ($all || ($target !== '' && hash_equals($target, $sid))) {
+                if ($others || $all || ($target !== '' && (hash_equals($target, $sid) || hash_equals($target, $token)))) {
                     SafeFs::unlinkUnder(defined('DATA_DIR')?DATA_DIR:(defined('NYX_DATA_DIR')?NYX_DATA_DIR:''), $f);
                     $revoked++;
                 }

@@ -98,6 +98,12 @@ final class IdentityController
             'username' => $u,
             'public_key' => $pk,
             'display_name' => (string)($b['display_name'] ?? $b['displayName'] ?? $u),
+            'email' => ($e = strtolower(trim((string)($b['email'] ?? '')))) !== '' && filter_var($e, FILTER_VALIDATE_EMAIL) ? $e : null,
+            'email_verified' => false,
+            'fingerprint' => (string)($b['fingerprint'] ?? ''),
+            'secondary_hash' => !empty($b['secondaryHash']) ? (string)$b['secondaryHash'] : null,
+            'totp_secret' => null,
+            'totp_enabled' => false,
             'password_hash' => $ph,
             'created_ms' => ApiEnvelope::nowMs(),
         ];
@@ -175,20 +181,20 @@ final class IdentityController
         }
 
         $row = $this->store()->get("identity/usernames/{$u}.json");
-        // Constant-time style: always hash something if missing to reduce timing signal
-        if (!$row || empty($row['password_hash'])) {
-            password_verify($pw, '$2y$10$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUV'); // dummy
-            $this->recordLoginFailure($lockKey, $now);
-            return ApiEnvelope::error('invalid credentials', 401);
-        }
-
-        if (!password_verify($pw, (string)$row['password_hash'])) {
+        // Constant-time style: verify against a dummy bcrypt hash when the
+        // account is missing so timing does not reveal whether it exists.
+        $known = is_array($row) && !empty($row['password_hash']);
+        $hash = $known
+            ? (string)$row['password_hash']
+            : '$2y$10$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUV';
+        if (!password_verify($pw, $hash) || !$known) {
             $this->recordLoginFailure($lockKey, $now);
             return ApiEnvelope::error('invalid credentials', 401);
         }
 
         $this->store()->delete($lockKey);
 
+        $mfaPending = !empty($row['totp_enabled']);
         $token = bin2hex(random_bytes(24));
         $this->store()->put("sessions/{$token}.json", [
             'token' => $token,
@@ -196,7 +202,10 @@ final class IdentityController
             'username' => $u,
             'created_ms' => ApiEnvelope::nowMs(),
             'device_id' => strtolower(trim((string)($r->header('X-Device-Id') ?? (($b['device_id'] ?? '') )))),
-            'expires_ms' => ApiEnvelope::nowMs() + 86400000 * 30,
+            // Pending-MFA sessions live 10 minutes and can only call
+            // auth/mfa/verify or auth/logout (SessionAuthenticator enforces).
+            'mfa_pending' => $mfaPending,
+            'expires_ms' => ApiEnvelope::nowMs() + ($mfaPending ? 600000 : 86400000 * 30),
         ]);
 
         return ApiEnvelope::ok([
@@ -206,6 +215,11 @@ final class IdentityController
             'user_id' => $row['user_id'] ?? null,
             'displayName' => $row['display_name'] ?? $u,
             'display_name' => $row['display_name'] ?? $u,
+            'mfaRequired' => !empty($row['totp_enabled']),
+            'hasSecondary' => !empty($row['secondary_hash']),
+            'email' => $row['email'] ?? null,
+            'emailVerified' => !empty($row['email_verified']),
+            'needEmailVerify' => !empty($row['email']) && empty($row['email_verified']),
         ]);
     }
 
@@ -228,6 +242,9 @@ final class IdentityController
             'user_id' => $row['user_id'] ?? $uid,
             'username' => $row['username'] ?? $auth['username'],
             'display_name' => $row['display_name'] ?? $row['username'] ?? '',
+            'email' => $row['email'] ?? null,
+            'email_verified' => !empty($row['email_verified']),
+            'totp_enabled' => !empty($row['totp_enabled']),
             'public_key' => $row['public_key'] ?? '',
         ]);
     }

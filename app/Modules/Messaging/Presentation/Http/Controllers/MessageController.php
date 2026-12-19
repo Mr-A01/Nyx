@@ -10,6 +10,7 @@ use Nyx\Shared\Infrastructure\Messaging\AccessGuard;
 use Nyx\Modules\Mining\Domain\ActivityMeter;
 use Nyx\Shared\Infrastructure\Messaging\MessageIntegrity;
 use Nyx\Shared\Infrastructure\Http\AuthContext;
+use Nyx\Modules\Attachments\Presentation\Http\Controllers\AttachmentController;
 final class MessageController {
     private function store(): FileStore { return new FileStore(defined('DATA_DIR')?DATA_DIR:''); }
     private function bus(): EventBus { return new EventBus($this->store()); }
@@ -213,6 +214,8 @@ final class MessageController {
         // no fat payload blob — saves disk + bandwidth
         MessageIntegrity::make()->sealNew($convId, $record);
         $s->put("messages/{$convId}/{$id}.json", $record);
+        // Members of this conversation may download its attachments.
+        AttachmentController::linkMessageAttachments($record['attachments'] ?? null, $convId, $sender);
         try { ActivityMeter::make()->record('message_relay', 1); } catch (\Throwable $e) {}
         $this->appendIndex($s, $convId, $id);
         try { $this->bus()->publish("conv:{$convId}", ['type' => 'message', 'message_id' => $id, 'conv_id' => $convId, 'created_ms' => $now]); } catch (\Throwable $e) {}
@@ -469,7 +472,7 @@ final class MessageController {
         if (!$isAuthor && !$isCollab) {
             return ApiEnvelope::error('forbidden', 403);
         }
-        if (!$isAuthor && $isCollab) {
+        if (!$isAuthor) { // collaborative message (guard above): member check
             // Member check
             $mem = $s->get("memberships/{$convId}/{$authUser}.json");
             if (!is_array($mem)) {
@@ -535,6 +538,15 @@ final class MessageController {
     }
 
     
+    /** QA P0: session-authenticated membership guard for pin/react/receipt. */
+    private function guardMember(Request $request, string $convId): ?JsonResponse {
+        $uid = AuthContext::userId($request);
+        if ($uid === '') return ApiEnvelope::error('unauthorized', 401);
+        if ($convId === '') return ApiEnvelope::error('conv_id required', 422);
+        $guard = \Nyx\Shared\Infrastructure\Messaging\AccessGuard::make();
+        if (!$guard->canRead($convId, $uid)) return ApiEnvelope::error('FORBIDDEN', 403);
+        return null;
+    }
     public function clear(Request $request): JsonResponse {
         // alias to space clear via messages path
         $body=$request->json()??[];
@@ -564,6 +576,7 @@ final class MessageController {
         } catch(\Throwable $e) {}
         $action=strtolower((string)($body['action']??'add'));
         if($id===''||$convId===''||$emoji==='') return ApiEnvelope::error('required',422);
+        if(($g=$this->guardMember($request,$convId))!==null) return $g;
         $key="messages/{$convId}/{$id}_reactions.json";
         $rec=$s->get($key)??['items'=>[]];
         if(!is_array($rec['items']??null)) $rec['items']=[];
@@ -574,9 +587,7 @@ final class MessageController {
                 $em=(string)($it['emoji']??''); $u=(string)($it['user_id']??'');
                 if($em===$emoji && strtolower($u)===strtolower($user)){
                     $had=true;
-                    if($action==='remove') continue; // drop
-                    if($action==='toggle') continue; // drop for toggle-off
-                    continue;
+                    continue; // drop for both remove and toggle-off
                 }
                 $filtered[]=$it;
             }
@@ -608,18 +619,21 @@ final class MessageController {
     }
     public function pin(Request $request): JsonResponse {
         $body=$request->json()??[]; $id=(string)($body['id']??$body['message_id']??''); $convId=(string)($body['conv_id']??$body['conversation_id']??'');
+        if(($g=$this->guardMember($request,$convId))!==null) return $g;
         $s=$this->store(); $key="pins/{$convId}.json"; $rec=$s->get($key)??['ids'=>[]]; if(!in_array($id,$rec['ids']??[],true)) $rec['ids'][]=$id; $s->put($key,$rec); return ApiEnvelope::ok($rec);
     }
     public function unpin(Request $request): JsonResponse {
         $body=$request->json()??[]; $id=(string)($body['id']??$body['message_id']??''); $convId=(string)($body['conv_id']??$body['conversation_id']??'');
+        if(($g=$this->guardMember($request,$convId))!==null) return $g;
         $s=$this->store(); $key="pins/{$convId}.json"; $rec=$s->get($key)??['ids'=>[]]; $rec['ids']=array_values(array_filter($rec['ids']??[],fn($x)=>$x!==$id)); $s->put($key,$rec); return ApiEnvelope::ok($rec);
     }
     public function listPins(Request $request): JsonResponse {
-        $convId=(string)($request->query('conv_id')??''); return ApiEnvelope::ok($this->store()->get("pins/{$convId}.json")??['ids'=>[]]);
+        $convId=(string)($request->query('conv_id')??''); if(($g=$this->guardMember($request,$convId))!==null) return $g; return ApiEnvelope::ok($this->store()->get("pins/{$convId}.json")??['ids'=>[]]);
     }
     public function receipt(Request $request): JsonResponse {
         $body=$request->json()??[]; $id=(string)($body['id']??$body['message_id']??''); $convId=(string)($body['conv_id']??$body['conversation_id']??'');
-        $s=$this->store(); $key="receipts/{$convId}/{$id}.json"; $rec=$s->get($key)??['items'=>[]]; $rec['items'][]=['user_id'=>(string)($body['user_id']??''),'type'=>(string)($body['type']??'delivered'),'ts'=>ApiEnvelope::nowMs()]; $s->put($key,$rec); return ApiEnvelope::ok($rec);
+        if(($g=$this->guardMember($request,$convId))!==null) return $g;
+        $s=$this->store(); $key="receipts/{$convId}/{$id}.json"; $rec=$s->get($key)??['items'=>[]]; $rec['items'][]=['user_id'=>AuthContext::userId($request),'type'=>(string)($body['type']??'delivered'),'ts'=>ApiEnvelope::nowMs()]; $s->put($key,$rec); return ApiEnvelope::ok($rec);
     }
     public function markRead(Request $request): JsonResponse {
         $body=$request->json()??[]; $user=AuthContext::userId($request,$body); $convId=(string)($body['conv_id']??$body['conversation_id']??$body['space_id']??'');
@@ -632,13 +646,13 @@ final class MessageController {
         if ($convId === '') return ApiEnvelope::error('conversation_id required', 422);
         $cursors = [];
         $s = $this->store();
-        $safeConv = method_exists($this, 'safeId') ? $this->safeId($convId) : preg_replace('/[^a-zA-Z0-9_\-]/', '_', $convId);
+        $safeConv = preg_replace('/[^a-zA-Z0-9_\-]/', '_', $convId) ?? '';
         if ($user !== '') {
-            $safeUser = method_exists($this, 'safeId') ? $this->safeId($user) : preg_replace('/[^a-zA-Z0-9_\-]/', '_', $user);
+            $safeUser = preg_replace('/[^a-zA-Z0-9_\-]/', '_', $user) ?? '';
             $rec = $s->get('readstate/' . $safeUser . '/' . $safeConv . '.json') ?? ['user_id' => $user, 'conv_id' => $convId, 'read_ms' => 0];
             $cursors[] = ['user_id' => $user, 'conv_id' => $convId, 'read_ms' => (int)($rec['read_ms'] ?? 0), 'message_id' => $rec['message_id'] ?? null];
         } else {
-            $base = method_exists($s, 'root') ? $s->root() : (defined('DATA_DIR') ? DATA_DIR : '');
+            $base = $s->root();
             $dir = $base . '/readstate';
             if (is_dir($dir)) {
                 foreach (glob($dir . '/*', GLOB_ONLYDIR) ?: [] as $udir) {
@@ -725,7 +739,15 @@ final class MessageController {
     }
 
 public function stream(Request $request): void {
-        $user = (string)($request->query('user_id') ?? '');
+        // QA P0: was unauthenticated and trusted ?user_id=, leaking plaintext
+        // of any user's conversations. Session identity only.
+        $user = AuthContext::userId($request);
+        if ($user === '') {
+            http_response_code(401);
+            header('Content-Type: application/json; charset=utf-8');
+            echo json_encode(['ok' => false, 'error' => ['message' => 'unauthorized']]);
+            return;
+        }
         $since = (int)($request->query('since_ms') ?? 0);
         @ini_set('zlib.output_compression', '0');
         @ini_set('output_buffering', 'off');
@@ -822,6 +844,8 @@ public function forward(Request $request): JsonResponse {
             "stored" => true,
         ];
         $s->put("messages/{$to}/{$id}.json", $record);
+        // Forwarder had read access to the source (checked above).
+        AttachmentController::linkMessageAttachments($record["attachments"] ?? null, $to, $user, true);
         $this->appendIndex($s, $to, $id);
         try { $this->bus()->publish("conv:{$to}", ["type"=>"message","message_id"=>$id,"conv_id"=>$to,"conversation_id"=>$to,"sender_id"=>$user,"created_ms"=>$now,"ts"=>$now,"ciphertext"=>$record["ciphertext"],"plaintext"=>$record["body"],"attachments"=>$record["attachments"],"forwarded_from"=>$record["forwarded_from"]]); } catch (\Throwable $e) {}
         $enriched = $this->enrichSender(MessageIntegrity::compact($record));

@@ -4,6 +4,8 @@ namespace Nyx\Modules\Search\Presentation\Http\Controllers;
 use Nyx\Core\Http\Request; use Nyx\Core\Http\JsonResponse;
 use Nyx\Shared\Infrastructure\Http\ApiEnvelope;
 use Nyx\Shared\Infrastructure\Storage\FileStore;
+use Nyx\Shared\Infrastructure\Http\AuthContext;
+use Nyx\Shared\Infrastructure\Messaging\AccessGuard;
 
 final class SearchController {
     public function messages(Request $request): JsonResponse {
@@ -20,6 +22,13 @@ final class SearchController {
                 foreach (glob($root . '/*', GLOB_ONLYDIR) ?: [] as $d) $convs[] = basename($d);
             }
         }
+        // Membership scoping: only conversations the caller may read are
+        // searched. Previously every conversation on the relay was scanned,
+        // leaking private message snippets to any authenticated user.
+        $uid = AuthContext::userId($request);
+        if ($uid === '') return ApiEnvelope::error('unauthorized', 401);
+        $guard = new AccessGuard($s);
+        $convs = array_values(array_filter($convs, static fn ($cid) => $guard->canRead((string)$cid, $uid)));
         foreach (array_slice($convs, 0, 50) as $cid) {
             $idx = $s->get("messages/{$cid}/_index.json") ?? ['ids' => []];
             foreach (($idx['ids'] ?? []) as $id) {
@@ -288,12 +297,7 @@ final class SearchController {
         $messages = [];
         try {
             $m = $this->messages($r);
-            // JsonResponse body
-            if (method_exists($m, 'getContent')) {
-                $md = json_decode((string)$m->getContent(), true);
-            } else {
-                $md = null;
-            }
+            $md = json_decode($m->content(), true);
             if (is_array($md)) {
                 $messages = $md['data']['hits'] ?? $md['data']['messages'] ?? [];
             }

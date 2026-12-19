@@ -1,7 +1,7 @@
 name: Client release
 on:
   push:
-    tags: ["client-v*"]
+    tags: ["v*", "client-v*"]
 permissions:
   contents: read
 jobs:
@@ -17,7 +17,7 @@ jobs:
         run: |
           version=$(tr -d ' \n' < client/VERSION)
           tag="$TAG"
-          test "$tag" = "client-v$version" || { echo "tag $tag != client-v$version"; exit 1; }
+          test "$tag" = "v$version" -o "$tag" = "client-v$version" || { echo "tag $tag != v$version"; exit 1; }
           echo "releasing NYX Client $version"
   build:
     needs: verify-version

@@ -5,9 +5,9 @@
   Read-only permissions.
 - `client-build.yml` — manual/PR cross-platform build matrix (Windows,
   Linux, Arch container, Android), named artifacts, package validation.
-- `client-release.yml` — `client-v*` tags only: version check, full build,
+- `client-release.yml` — `v*` tags (legacy `client-v*` also accepted): version check, full build,
   assert exactly the 12 release assets, publish GitHub Release in
-  `MHDLabs/Nyx`. `contents: write` only in the release job.
+  this repository. `contents: write` only in the release job.
 
 All actions are pinned to immutable commit SHAs with version comments and
 run on Node 24. Android signing uses the fixed release key from the
